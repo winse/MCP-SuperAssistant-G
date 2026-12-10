@@ -530,6 +530,177 @@ async function main() {
     }
   });
 
+  await runTest('ChatGPT: MCP button injects next to localized Chinese plus button wrapped in Radix span inside [grid-area:leading]', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/');
+    document.body.innerHTML = `
+      <main>
+        <form data-type="unified-composer">
+          <div class="grid">
+            <div class="[grid-area:leading]">
+              <span class="flex" data-state="closed">
+                <button type="button" class="composer-btn" aria-label="添加文件等" aria-haspopup="menu" aria-expanded="false">+</button>
+              </span>
+            </div>
+            <div class="[grid-area:primary]">
+              <div id="prompt-textarea" contenteditable="true" role="textbox"></div>
+            </div>
+            <div class="[grid-area:trailing]">
+              <button type="submit" aria-label="发送提示">Send</button>
+            </div>
+          </div>
+        </form>
+      </main>
+    `;
+    const adapter = setupChatGptAdapter();
+    adapter.injectMCPPopoverManually();
+    const container = document.getElementById('mcp-popover-container');
+    const leading = document.querySelector('[class*="[grid-area:leading]"]');
+    const spanWrapper = leading?.querySelector('span');
+    assert(container, 'MCP button container was not injected');
+    assert(container?.parentElement === leading, 'MCP button should sit inside [grid-area:leading] rather than inside Radix span');
+    assert(spanWrapper?.nextElementSibling === container, 'MCP button should be inserted right after the + button span wrapper');
+    assert(!spanWrapper?.contains(container!), 'MCP button must not be nested inside Radix tooltip trigger span');
+    await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: late-2026 form[data-chatgpt-composer] without #prompt-textarea or data-testid injects MCP button and supports insert/submit', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/new-composer-2026');
+    document.body.innerHTML = `
+      <main>
+        <form data-chatgpt-composer="true">
+          <div class="composer-shell">
+            <div class="actions-left">
+              <button type="button" aria-label="附加內容" aria-haspopup="menu">+</button>
+            </div>
+            <div data-composer-markdown="true" contenteditable="true" role="textbox"></div>
+            <div class="actions-right">
+              <button type="submit" aria-label="傳送">Send</button>
+            </div>
+          </div>
+        </form>
+      </main>
+    `;
+    const editor = document.querySelector<HTMLElement>('form[data-chatgpt-composer] [contenteditable="true"]')!;
+    const sendBtn = document.querySelector<HTMLButtonElement>('form[data-chatgpt-composer] button[type="submit"]')!;
+    Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+    const sent: string[] = [];
+    editor.addEventListener('paste', (event: Event) => {
+      const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      if (!text) return;
+      event.preventDefault();
+      editor.textContent = (editor.textContent || '') + text;
+    });
+    sendBtn.addEventListener('click', () => {
+      sent.push(editor.textContent || '');
+    });
+
+    const adapter = setupChatGptAdapter();
+    adapter.injectMCPPopoverManually();
+    const container = document.getElementById('mcp-popover-container');
+    assert(container, 'MCP button container was not injected on form[data-chatgpt-composer]');
+    assert(container?.parentElement?.classList.contains('actions-left'), 'MCP button should be placed beside the menu button');
+
+    const inserted = await adapter.insertText('hello from new composer');
+    assert(inserted, 'insertText failed on form[data-chatgpt-composer]');
+    assert(chipIsPresent() || (editor.textContent || '').includes('hello from new composer'), 'editor missing inserted text or chip');
+
+    const submitted = await adapter.submitForm();
+    assert(submitted, 'submitForm failed on form[data-chatgpt-composer]');
+    assert(sent.length === 1 && sent[0].includes('hello from new composer'), 'submitForm did not click button[type="submit"]');
+    await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: logged-out composer places MCP button before localized dictation/trailing button', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/');
+    document.body.innerHTML = `
+      <main>
+        <form data-logged-out="true">
+          <div class="[grid-area:leading]">
+            <button type="button" aria-label="添加文件等">+</button>
+          </div>
+          <textarea id="mobile-composer-prompt"></textarea>
+          <div class="[grid-area:trailing]">
+            <button type="button" aria-label="开始语音输入">Mic</button>
+          </div>
+        </form>
+      </main>
+    `;
+    const adapter = setupChatGptAdapter();
+    adapter.injectMCPPopoverManually();
+    const container = document.getElementById('mcp-popover-container');
+    const trailing = document.querySelector('[class*="[grid-area:trailing]"]');
+    const micBtn = trailing?.querySelector('button');
+    assert(container, 'MCP button container not injected in logged-out composer');
+    assert(container?.parentElement === trailing, 'logged-out MCP button should be in trailing area');
+    assert(container?.nextElementSibling === micBtn, 'logged-out MCP button should sit before the dictation button');
+    await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: structural composer fallback injects MCP button even without testids, grid classes, or known aria-labels', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/');
+    document.body.innerHTML = `
+      <main>
+        <form data-chatgpt-composer="true">
+          <div contenteditable="true" role="textbox"></div>
+          <div class="toolbar">
+            <button type="button" aria-label="Unknown Localized Label">Attach</button>
+            <button type="submit" aria-label="Unknown Send">Go</button>
+          </div>
+        </form>
+      </main>
+    `;
+    const adapter = setupChatGptAdapter();
+    adapter.injectMCPPopoverManually();
+    const container = document.getElementById('mcp-popover-container');
+    const toolbar = document.querySelector('.toolbar');
+    assert(container, 'structural fallback failed to inject MCP button');
+    assert(container?.parentElement === toolbar, 'MCP button should be injected inside composer toolbar');
+    await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: MutationObserver re-injects MCP button after composer DOM replacement', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/reinject-test');
+    document.body.innerHTML = `
+      <main>
+        <form data-chatgpt-composer="true">
+          <div class="[grid-area:leading]">
+            <button type="button" aria-label="添加文件等">+</button>
+          </div>
+          <div contenteditable="true" role="textbox"></div>
+        </form>
+      </main>
+    `;
+    const adapter = setupChatGptAdapter();
+    await adapter.activate();
+    await waitFor(() => !!document.getElementById('mcp-popover-container'), 2000, 'initial MCP button injection');
+
+    // Simulate React unmounting and re-rendering the composer
+    document.getElementById('mcp-popover-container')?.remove();
+    const markerNode = document.createElement('span');
+    document.querySelector('form')?.appendChild(markerNode);
+
+    await waitFor(() => !!document.getElementById('mcp-popover-container'), 2000, 're-injected MCP button');
+    await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: isSupported covers main, conversation, GPT, project, and codex routes', async () => {
+    const adapter = setupChatGptAdapter();
+    window.__setMockHost('chatgpt.com');
+    for (const p of ['/', '/c/abc-123', '/g/g-p-123/project', '/codex', '/share/xyz']) {
+      window.__setMockPath(p);
+      assert(adapter.isSupported() === true, `expected isSupported() true for ${p}`);
+    }
+    window.__setMockHost('example.com');
+    window.__setMockPath('/');
+    assert(adapter.isSupported() === false, 'expected isSupported() false for non-ChatGPT host');
+    window.__setMockHost('chatgpt.com');
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }

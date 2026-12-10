@@ -30,26 +30,27 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   // CSS selectors for ChatGPT's UI elements
   // Updated selectors based on current ChatGPT interface
   private readonly selectors = {
-    // Primary chat input selector (ProseMirror contenteditable)
-    // Logged-out chatgpt.com renders a plain <textarea id="mobile-composer-prompt"> instead of ProseMirror.
-    CHAT_INPUT: '#prompt-textarea, .ProseMirror[contenteditable="true"], div[contenteditable="true"][data-id*="prompt"], textarea#mobile-composer-prompt',
-    // Submit button selectors (multiple fallbacks). Verified live Jan 2026: the send button only
-    // renders once the composer has text (an empty composer shows a dictation button instead).
-    // Kept selectors are combinator-free so they're safe inside inputChips' target.closest() interceptor.
-    SUBMIT_BUTTON: 'button[data-testid="send-button"], button#composer-submit-button, button[aria-label="Send"], button[aria-label="Send prompt"], button[aria-label*="Send"]',
+    // Primary chat input selector (ProseMirror / Markdown contenteditable)
+    // Late-2026 ChatGPT moved to form[data-chatgpt-composer] without #prompt-textarea;
+    // logged-out chatgpt.com renders a plain <textarea id="mobile-composer-prompt">.
+    CHAT_INPUT: 'form[data-chatgpt-composer] [data-composer-markdown][contenteditable="true"], form[data-chatgpt-composer] div[contenteditable="true"][role="textbox"], form[data-chatgpt-composer] div[contenteditable="true"], #prompt-textarea, .ProseMirror[contenteditable="true"], div[contenteditable="true"][data-id*="prompt"], textarea#mobile-composer-prompt',
+    // Submit button selectors (multiple fallbacks). The send button only renders once the
+    // composer has text (an empty composer shows a dictation/voice button instead).
+    // Late-2026 ChatGPT dropped data-testid="send-button" in favor of form[data-chatgpt-composer] button[type="submit"].
+    SUBMIT_BUTTON: 'button[data-testid="send-button"], button#composer-submit-button, form[data-chatgpt-composer] button[type="submit"], form[data-type="unified-composer"] button[type="submit"], button[aria-label="Send"], button[aria-label="Send prompt"], button[aria-label*="Send"], button[aria-label*="发送"], button[aria-label*="傳送"]',
     // File upload related selectors
-    FILE_UPLOAD_BUTTON: '#upload-file-btn, button[aria-label^="Add files"], button[aria-label*="Add photos"], button[data-testid="composer-action-file-upload"] button',
+    FILE_UPLOAD_BUTTON: '#upload-file-btn, #composer-plus-btn, [data-testid="composer-plus-btn"], button[aria-label^="Add files"], button[aria-label*="Add photos"], button[aria-label*="添加文件"], button[aria-label*="新增檔案"], button[aria-label*="上传"], button[aria-label*="附加"], button[data-testid="composer-action-file-upload"] button',
     FILE_INPUT: 'input[type="file"][multiple]',
     // Main panel and container selectors
     MAIN_PANEL: 'main, [role="region"][aria-label="Conversation"], .chat-container, [data-testid="conversation-turn-wrapper"]',
     // Drop zones for file attachment
-    DROP_ZONE: '#prompt-textarea, .ProseMirror, [data-composer-body], [data-testid="composer-text-input"], .composer-parent',
+    DROP_ZONE: 'form[data-chatgpt-composer] div[contenteditable="true"], #prompt-textarea, .ProseMirror, [data-composer-body], [data-testid="composer-text-input"], .composer-parent',
     // File preview elements
     FILE_PREVIEW: '.file-preview, .attachment-preview, [data-testid="file-attachment"]',
     // Button insertion points (for MCP popover) - targeting leading area next to plus button
-    BUTTON_INSERTION_CONTAINER: '[grid-area="leading"], .composer-leading-actions, [data-testid="composer-plus-btn"], button[aria-label^="Add files"]',
+    BUTTON_INSERTION_CONTAINER: '[grid-area="leading"], [class*="[grid-area:leading]"], .composer-leading-actions, [data-testid="composer-plus-btn"], #composer-plus-btn, button[aria-label^="Add files"]',
     // Alternative insertion points
-    FALLBACK_INSERTION: '.composer-parent, .relative.flex.w-full.items-end, [data-testid="composer-trailing-actions"]'
+    FALLBACK_INSERTION: 'form[data-chatgpt-composer], form[data-type="unified-composer"], .composer-parent, .relative.flex.w-full.items-end, [data-testid="composer-trailing-actions"], [class*="[grid-area:trailing]"]'
   };
 
   // URL patterns for navigation tracking
@@ -61,6 +62,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   private mcpPopoverRoot: any = null; // Store React root to prevent multiple roots
   private mutationObserver: MutationObserver | null = null;
   private popoverCheckInterval: NodeJS.Timeout | null = null;
+  private reinjectTimer: ReturnType<typeof setTimeout> | null = null;
   
   // Setup state tracking
   private storeEventListenersSetup: boolean = false;
@@ -495,10 +497,8 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
 
     // Check if we're on a supported ChatGPT page
     const supportedPatterns = [
-      /^https:\/\/chatgpt\.com\/$/,           // Main page
-      /^https:\/\/chatgpt\.com\/c\/.*/,      // Specific conversations
-      /^https:\/\/chatgpt\.com\/g\/.*/,      // Custom GPTs
-      /^https:\/\/chatgpt\.com\/\?.*/        // Chat with query params
+      /^https:\/\/chatgpt\.com\/?(?:\?.*|#.*)?$/,          // Main page (with optional query/hash)
+      /^https:\/\/chatgpt\.com\/(?:c|g|s|share|project|codex)(?:\/.*)?$/ // Conversations, GPTs, Projects, Codex
     ];
 
     const isSupported = supportedPatterns.some(pattern => pattern.test(currentUrl));
@@ -696,13 +696,23 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       /* Integration with ChatGPT's composer layout */
       [data-testid="composer-footer-actions"] .mcp-chatgpt-button-base,
       .composer-footer-actions .mcp-chatgpt-button-base,
-      [grid-area="leading"] .mcp-chatgpt-button-base {
+      [grid-area="leading"] .mcp-chatgpt-button-base,
+      [class*="[grid-area:leading]"] .mcp-chatgpt-button-base {
         margin: 0 4px;
       }
 
+      /* Keep leading slot horizontal when MCP button sits next to the + button */
+      [grid-area="leading"]:has(> #mcp-popover-container),
+      [class*="[grid-area:leading]"]:has(> #mcp-popover-container) {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
       /* Specific styling for leading area placement next to plus button */
-      [grid-area="leading"] .mcp-chatgpt-button-base {
-        margin-left: 8px;
+      [grid-area="leading"] .mcp-chatgpt-button-base,
+      [class*="[grid-area:leading]"] .mcp-chatgpt-button-base {
+        margin-left: 4px;
         margin-right: 4px;
       }
 
@@ -849,13 +859,17 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
         }
       });
 
-      if (shouldReinject) {
-        // Only attempt re-injection if we can find an insertion point
-        const insertionPoint = this.findButtonInsertionPoint();
-        if (insertionPoint) {
-          this.context.logger.debug('MCP popover removed, attempting to re-inject');
-          this.setupUIIntegration();
-        }
+      if (shouldReinject && !this.reinjectTimer) {
+        this.reinjectTimer = setTimeout(() => {
+          this.reinjectTimer = null;
+          if (!document.getElementById('mcp-popover-container')) {
+            const insertionPoint = this.findButtonInsertionPoint();
+            if (insertionPoint) {
+              this.context.logger.debug('MCP popover removed, attempting to re-inject');
+              this.injectMCPPopover(insertionPoint);
+            }
+          }
+        }, 120);
       }
     });
 
@@ -893,7 +907,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   private async waitForPageReady(): Promise<void> {
     return new Promise((resolve, reject) => {
       let attempts = 0;
-      const maxAttempts = 5; // Maximum 10 seconds (20 * 500ms)
+      const maxAttempts = 20; // Maximum 10 seconds (20 * 500ms)
       
       const checkReady = () => {
         attempts++;
@@ -957,6 +971,10 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   private cleanupDOMObservers(): void {
     this.context.logger.debug('Cleaning up DOM observers for ChatGPT adapter');
 
+    if (this.reinjectTimer) {
+      clearTimeout(this.reinjectTimer);
+      this.reinjectTimer = null;
+    }
     if (this.mutationObserver) {
       this.mutationObserver.disconnect();
       this.mutationObserver = null;
@@ -1025,42 +1043,178 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
     }
   }
 
+  private getComposerForm(): HTMLFormElement | null {
+    const explicitForm = document.querySelector(
+      'form[data-chatgpt-composer], form[data-type="unified-composer"]'
+    ) as HTMLFormElement | null;
+    if (explicitForm) return explicitForm;
+
+    for (const sel of this.selectors.CHAT_INPUT.split(', ')) {
+      const input = document.querySelector(sel.trim()) as HTMLElement | null;
+      const form = input?.closest('form') as HTMLFormElement | null;
+      if (form) return form;
+    }
+    return null;
+  }
+
+  private resolveButtonInsertionTarget(
+    button: Element,
+    composerRoot: Element | null,
+    position: 'after' | 'before' = 'after'
+  ): { container: Element; insertAfter: Element | null; insertBefore?: Element } | null {
+    const parent = button.parentElement;
+    if (!parent) return null;
+
+    // ChatGPT wraps composer buttons in Radix tooltip/popover trigger <span>s inside a flex/grid slot.
+    // Insert next to that wrapper rather than inside the <span> so React/Radix won't wipe or misalign it.
+    let anchor: Element = button;
+    let container: Element = parent;
+    if (
+      parent.tagName === 'SPAN' &&
+      parent.parentElement &&
+      (!composerRoot || composerRoot.contains(parent.parentElement))
+    ) {
+      anchor = parent;
+      container = parent.parentElement;
+    }
+
+    if (position === 'before') {
+      return { container, insertAfter: anchor.previousElementSibling, insertBefore: anchor };
+    }
+    return { container, insertAfter: anchor };
+  }
+
   private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null; insertBefore?: Element } | null {
     this.context.logger.debug('Finding button insertion point for MCP popover next to plus button');
 
-    // Try to find the plus button first
-    // Nov 2026 UI dropped the data-testid; the button is now labelled "Add files and more".
-    const plusButton = document.querySelector('[data-testid="composer-plus-btn"], button[aria-label^="Add files"]');
-    // The logged-out composer overlays its "+" cell on the text box, so there is no room
-    // beside it; sit before the dictation button on the right instead.
-    const dictation = plusButton?.closest('form[data-logged-out]')?.querySelector('button[aria-label="Start dictation"]');
-    if (dictation?.parentElement) {
-      return { container: dictation.parentElement, insertAfter: dictation.previousElementSibling, insertBefore: dictation };
-    }
-    if (plusButton && plusButton.parentElement) {
-      this.context.logger.debug('Found plus button, inserting MCP button after it');
-      return { container: plusButton.parentElement, insertAfter: plusButton };
+    const composerForm = this.getComposerForm();
+    const searchRoot: ParentNode = composerForm ?? document;
+
+    const plusSelectors = [
+      '[data-testid="composer-plus-btn"]',
+      '#composer-plus-btn',
+      'button[aria-label^="Add files"]',
+      'button[aria-label*="Add photos"]',
+      'button[aria-label*="添加文件"]',
+      'button[aria-label*="新增檔案"]',
+      'button[aria-label*="上传"]',
+      'button[aria-label*="附加"]',
+      'button.composer-btn[aria-haspopup="menu"]'
+    ].join(', ');
+
+    let plusButton = searchRoot.querySelector(plusSelectors);
+    if (!plusButton && composerForm) {
+      // Locale-agnostic fallback: the "+" attach control is a menu-trigger button in the composer form.
+      const menuButtons = Array.from(composerForm.querySelectorAll('button[aria-haspopup="menu"]'));
+      plusButton = menuButtons.find(btn => !btn.closest('#mcp-popover-container')) ?? null;
     }
 
-    // Try to find the leading area container
-    const leadingArea = document.querySelector('[grid-area="leading"]');
+    // The logged-out composer overlays its "+" cell on the text box, so there is no room
+    // beside it; sit before the dictation/trailing button on the right instead.
+    const loggedOutForm = (composerForm?.matches('[data-logged-out]')
+      ? composerForm
+      : plusButton?.closest('form[data-logged-out]')) as Element | null;
+    if (loggedOutForm) {
+      const dictation = loggedOutForm.querySelector(
+        'button[aria-label="Start dictation"], button[aria-label*="dictation" i], button[aria-label*="语音"], button[aria-label*="語音"]'
+      );
+      if (dictation) {
+        const target = this.resolveButtonInsertionTarget(dictation, loggedOutForm, 'before');
+        if (target) return target;
+      }
+      const trailingBtn = loggedOutForm.querySelector(
+        '[class*="[grid-area:trailing]"] button, [data-testid="composer-trailing-actions"] button, button[type="submit"]'
+      );
+      if (trailingBtn) {
+        const target = this.resolveButtonInsertionTarget(trailingBtn, loggedOutForm, 'before');
+        if (target) return target;
+      }
+    }
+
+    if (plusButton) {
+      const target = this.resolveButtonInsertionTarget(plusButton, composerForm, 'after');
+      if (target) {
+        this.context.logger.debug('Found plus button, inserting MCP button after it');
+        return target;
+      }
+    }
+
+    // Leading area container: ChatGPT uses Tailwind's [grid-area:leading] class (not a grid-area HTML attr).
+    const leadingArea = searchRoot.querySelector(
+      '[grid-area="leading"], [class*="[grid-area:leading]"], .composer-leading-actions'
+    );
     if (leadingArea) {
-      this.context.logger.debug('Found leading area, looking for plus button within it');
+      this.context.logger.debug('Found leading area, inserting MCP button inside it');
       const plusButtonInLeading = leadingArea.querySelector('button');
       if (plusButtonInLeading) {
-        return { container: leadingArea, insertAfter: plusButtonInLeading };
+        const target = this.resolveButtonInsertionTarget(plusButtonInLeading, leadingArea, 'after');
+        if (target) return target;
       }
-      // If no button found in leading area, append to the end
       return { container: leadingArea, insertAfter: null };
     }
 
-    // Fallback to original trailing area selectors if leading area not found
-    const fallbackSelectors = [
+    // Footer / trailing action bars inside composer
+    const footerSelectors = [
       '[data-testid="composer-footer-actions"]',
       '.composer-footer-actions',
+      '[class*="[grid-area:footer]"]'
+    ];
+    for (const selector of footerSelectors) {
+      const container = searchRoot.querySelector(selector);
+      if (container) {
+        this.context.logger.debug(`Found footer insertion point: ${selector}`);
+        const buttons = Array.from(container.querySelectorAll('button')).filter(
+          btn => !btn.closest('#mcp-popover-container')
+        );
+        const lastButton = buttons.length > 0 ? buttons[buttons.length - 1] : null;
+        if (lastButton) {
+          const target = this.resolveButtonInsertionTarget(lastButton, container, 'after');
+          if (target) return target;
+        }
+        return { container, insertAfter: null };
+      }
+    }
+
+    const trailingArea = searchRoot.querySelector(
+      '[data-testid="composer-trailing-actions"], [class*="[grid-area:trailing]"]'
+    );
+    if (trailingArea) {
+      this.context.logger.debug('Found trailing area, inserting MCP button before trailing controls');
+      const firstTrailingBtn = trailingArea.querySelector('button');
+      if (firstTrailingBtn) {
+        const target = this.resolveButtonInsertionTarget(firstTrailingBtn, trailingArea, 'before');
+        if (target) return target;
+      }
+      return { container: trailingArea, insertAfter: null };
+    }
+
+    // Structural fallback inside the composer form (survives class/aria-label/testid rewrites)
+    if (composerForm) {
+      const formButtons = Array.from(composerForm.querySelectorAll('button')).filter(
+        btn => !btn.closest('#mcp-popover-container')
+      );
+      const nonSubmitBtn = formButtons.find(btn => btn.getAttribute('type') !== 'submit');
+      if (nonSubmitBtn) {
+        const target = this.resolveButtonInsertionTarget(nonSubmitBtn, composerForm, 'after');
+        if (target) {
+          this.context.logger.debug('Found structural composer button fallback');
+          return target;
+        }
+      }
+      const submitBtn = formButtons.find(btn => btn.getAttribute('type') === 'submit');
+      if (submitBtn) {
+        const target = this.resolveButtonInsertionTarget(submitBtn, composerForm, 'before');
+        if (target) {
+          this.context.logger.debug('Found structural composer submit button fallback');
+          return target;
+        }
+      }
+    }
+
+    // Legacy document-level fallback selectors
+    const fallbackSelectors = [
       '.flex.items-center[data-testid*="composer"]',
-      '.relative.flex.w-full.items-end',
-      '[data-testid="composer-trailing-actions"]'
+      '.relative.flex.w-full.items-end'
     ];
 
     for (const selector of fallbackSelectors) {
@@ -1094,10 +1248,13 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       
       // Adjust margin based on container type
       const { container, insertAfter, insertBefore } = insertionPoint;
-      if (container.matches('[grid-area="leading"]') || container.closest('[grid-area="leading"]')) {
-        reactContainer.style.margin = '0 0 0 8px'; // More space from plus button
+      if (
+        container.matches('[grid-area="leading"], [class*="[grid-area:leading]"]') ||
+        container.closest('[grid-area="leading"], [class*="[grid-area:leading]"]')
+      ) {
+        reactContainer.style.margin = '0 0 0 4px';
       } else {
-        reactContainer.style.margin = '0 4px'; // Default spacing
+        reactContainer.style.margin = '0 4px';
       }
 
       // Insert at appropriate location
