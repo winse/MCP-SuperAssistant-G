@@ -669,13 +669,14 @@ class InputChipManager {
    */
   private restoreChipsIfPayloadLost(pending: Chip[]): void {
     if (this.chips.length || !pending.length || !this.adapter) return;
+    const anchors = this.adapter.getChipAnchors?.();
+    if ((this.adapter as any).hasPendingPastedAttachment?.(anchors?.input)) return;
     const draft = this.readNativeDraft();
     const normalizedDraft = draft?.replace(/\r\n?/g, '\n');
     if (normalizedDraft != null && pending.every(chip => normalizedDraft.includes(chip.text.replace(/\r\n?/g, '\n')))) return;
 
     this.chips = pending;
     this.ensureWatchdog();
-    const anchors = this.adapter.getChipAnchors?.();
     if (anchors) {
       this.ensureUI(anchors);
       this.ensureListeners();
