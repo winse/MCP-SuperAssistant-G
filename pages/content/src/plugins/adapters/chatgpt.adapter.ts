@@ -63,6 +63,8 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   private mutationObserver: MutationObserver | null = null;
   private popoverCheckInterval: NodeJS.Timeout | null = null;
   private reinjectTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastPasteUsedAttachment: boolean = false;
+  private lastPasteForm: HTMLElement | null = null;
   
   // Setup state tracking
   private storeEventListenersSetup: boolean = false;
@@ -259,6 +261,12 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
 
       if (!targetElement.isConnected || !isSameConversationContext(originHref, window.location.href, sessionId)) return false;
       if (!options?.targetElement && this.getChipAnchors()?.input !== targetElement) return false;
+
+      const composerForm = targetElement.closest('form') as HTMLElement | null;
+      const beforeFormSnapshot = this.getComposerAttachmentSnapshot(composerForm, targetElement);
+      this.lastPasteUsedAttachment = false;
+      this.lastPasteForm = null;
+
       const dataTransfer = new DataTransfer();
       dataTransfer.setData('text/plain', text);
       targetElement.dispatchEvent(new ClipboardEvent('paste', {
@@ -267,26 +275,58 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
         clipboardData: dataTransfer,
       }));
 
-      // Verify on the next tick that content actually grew. ProseMirror can silently ignore a
-      // synthetic write; returning false lets the chip flush restore the chips rather than drop them.
-      await new Promise(r => setTimeout(r, 50));
-      const after = targetElement.textContent || '';
-      if (after.length <= before.length) {
-        this.context.logger.error('ChatGPT insertText no-op: ProseMirror content did not grow after paste');
+      // Verify that ProseMirror accepted the paste. Small pastes grow targetElement.textContent,
+      // while large pastes (~10k+ chars) are converted by ChatGPT into a "Pasted text" attachment
+      // card inside the composer <form> while leaving targetElement.textContent unchanged.
+      let acceptedInline = false;
+      let acceptedAsAttachment = false;
+      let after = before;
+      const checkDelays = [50, 50, 100, 100, 100];
+      for (const delay of checkDelays) {
+        await new Promise(r => setTimeout(r, delay));
+        if (!targetElement.isConnected || !isSameConversationContext(originHref, window.location.href, sessionId)) {
+          return false;
+        }
+        after = targetElement.textContent || '';
+        if (after.length > before.length) {
+          acceptedInline = true;
+          break;
+        }
+        const afterFormSnapshot = this.getComposerAttachmentSnapshot(composerForm, targetElement);
+        if (
+          afterFormSnapshot.nonEditorElements > beforeFormSnapshot.nonEditorElements ||
+          afterFormSnapshot.nonEditorTextLen > beforeFormSnapshot.nonEditorTextLen
+        ) {
+          acceptedAsAttachment = true;
+          break;
+        }
+      }
+
+      if (!acceptedInline && !acceptedAsAttachment) {
+        this.context.logger.error('ChatGPT insertText no-op: ProseMirror content did not grow and no pasted-text attachment appeared');
         this.emitExecutionFailed('insertText', 'ProseMirror did not accept inserted text');
         return false;
+      }
+
+      if (acceptedAsAttachment) {
+        this.lastPasteUsedAttachment = true;
+        this.lastPasteForm = composerForm;
       }
 
       // Emit success event to the new event system
       this.emitExecutionCompleted('insertText', { text }, {
         success: true,
-        method: 'prosemirror-paste',
+        method: acceptedAsAttachment ? 'prosemirror-paste-attachment' : 'prosemirror-paste',
         originalLength: before.length,
         newLength: text.length,
         totalLength: after.length
       });
 
-      this.context.logger.debug(`Text inserted successfully. Original: ${before.length}, Added: ${text.length}, Total: ${after.length}`);
+      this.context.logger.debug(
+        acceptedAsAttachment
+          ? `Text inserted as ChatGPT pasted-text attachment (${text.length} chars)`
+          : `Text inserted successfully. Original: ${before.length}, Added: ${text.length}, Total: ${after.length}`
+      );
       return true;
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
@@ -332,16 +372,40 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
 
     this.context.logger.debug('Attempting to submit ChatGPT chat input');
 
-    let submitButton: HTMLButtonElement | null = null;
-
-    // Try multiple selectors for better compatibility
     const selectors = this.selectors.SUBMIT_BUTTON.split(', ');
-    for (const selector of selectors) {
-      submitButton = document.querySelector(selector.trim()) as HTMLButtonElement;
-      if (submitButton) {
-        this.context.logger.debug(`Found submit button using selector: ${selector.trim()}`);
-        break;
+    const composerForm = composer?.closest('form') as HTMLElement | null;
+    const findSubmitButton = (): HTMLButtonElement | null => {
+      if (composerForm) {
+        for (const selector of selectors) {
+          const btn = composerForm.querySelector(selector.trim()) as HTMLButtonElement | null;
+          if (btn) return btn;
+        }
+        const formSubmit = composerForm.querySelector('button[type="submit"]') as HTMLButtonElement | null;
+        if (formSubmit) return formSubmit;
       }
+      for (const selector of selectors) {
+        const btn = document.querySelector(selector.trim()) as HTMLButtonElement | null;
+        if (btn) return btn;
+      }
+      return null;
+    };
+
+    const isButtonReady = (btn: HTMLButtonElement | null): btn is HTMLButtonElement => {
+      if (!btn || !btn.isConnected) return false;
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+      const rect = btn.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    };
+
+    // When ChatGPT converts a large paste into a "Pasted text" attachment card ("Adding pasted text..."),
+    // the Send button stays disabled until attachment processing completes. Wait for it to become enabled.
+    const maxWaitMs = this.lastPasteUsedAttachment ? 15000 : 2000;
+    const deadline = Date.now() + maxWaitMs;
+    let submitButton = findSubmitButton();
+    while (!isButtonReady(submitButton) && Date.now() < deadline) {
+      if (!canSend()) return false;
+      await new Promise(r => setTimeout(r, 100));
+      submitButton = findSubmitButton();
     }
 
     if (!submitButton) {
@@ -352,7 +416,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
 
     try {
       // Check if the button is disabled
-      if (submitButton.disabled) {
+      if (submitButton.disabled || submitButton.getAttribute('aria-disabled') === 'true') {
         this.context.logger.warn('ChatGPT submit button is disabled');
         this.emitExecutionFailed('submitForm', 'Submit button is disabled');
         return false;
@@ -368,6 +432,8 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
 
       // Click the submit button to send the message
       if (!canSend()) return false;
+      this.lastPasteUsedAttachment = false;
+      this.lastPasteForm = null;
       submitButton.click();
 
       // Emit success event to the new event system
@@ -1041,6 +1107,46 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
       // This integrates with the new architecture's state management
       this.context.logger.debug('Tool execution handled with new architecture integration');
     }
+  }
+
+  /**
+   * Snapshot non-editor DOM elements and text inside the composer form (excluding our own
+   * injected chip host / MCP popover) so insertText can detect when ChatGPT converts a large
+   * paste into a "Pasted text" attachment card instead of inserting inline into ProseMirror.
+   */
+  private getComposerAttachmentSnapshot(
+    form: HTMLElement | null,
+    editor: HTMLElement
+  ): { nonEditorElements: number; nonEditorTextLen: number } {
+    if (!form) return { nonEditorElements: 0, nonEditorTextLen: 0 };
+    let nonEditorElements = 0;
+    let nonEditorTextLen = 0;
+    const walk = (node: Node) => {
+      if (node === editor) return;
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as Element;
+        if (el.id === 'mcp-input-chips-host' || el.id === 'mcp-popover-container') return;
+        nonEditorElements++;
+        for (let child = el.firstChild; child; child = child.nextSibling) {
+          walk(child);
+        }
+      } else if (node.nodeType === Node.TEXT_NODE) {
+        nonEditorTextLen += (node.textContent || '').trim().length;
+      }
+    };
+    for (let child = form.firstChild; child; child = child.nextSibling) {
+      walk(child);
+    }
+    return { nonEditorElements, nonEditorTextLen };
+  }
+
+  /**
+   * True when the most recent paste was accepted by ChatGPT as a "Pasted text" attachment card
+   * inside the still-connected composer form, so inputChips should not re-restore those chips.
+   */
+  public hasPendingPastedAttachment(input?: HTMLElement | null): boolean {
+    if (!this.lastPasteUsedAttachment || !this.lastPasteForm?.isConnected) return false;
+    return !input || this.lastPasteForm.contains(input);
   }
 
   private getComposerForm(): HTMLFormElement | null {
