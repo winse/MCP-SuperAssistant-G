@@ -701,6 +701,116 @@ async function main() {
     window.__setMockHost('chatgpt.com');
   });
 
+  await runTest('ChatGPT: large paste converted to Pasted-text attachment card consumes chips once and waits for Send button to re-enable', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/pasted-text-card');
+    document.body.innerHTML = `
+      <main>
+        <form data-chatgpt-composer="true">
+          <div class="attachments"></div>
+          <div data-composer-markdown="true" contenteditable="true" role="textbox">继续</div>
+          <button type="submit" aria-label="发送提示">Send</button>
+        </form>
+      </main>
+    `;
+    const form = document.querySelector<HTMLFormElement>('form[data-chatgpt-composer]')!;
+    const attachments = form.querySelector<HTMLElement>('.attachments')!;
+    const editor = form.querySelector<HTMLElement>('[contenteditable="true"]')!;
+    const sendBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+
+    let pastedCards = 0;
+    let sendClicks = 0;
+    editor.addEventListener('paste', (event: Event) => {
+      const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      if (!text) return;
+      event.preventDefault();
+      // Simulate ChatGPT converting large paste into a "粘贴的文本" attachment card
+      // without growing editor.textContent, while disabling Send during async processing.
+      pastedCards++;
+      const card = document.createElement('div');
+      card.className = 'pasted-text-card';
+      card.textContent = `${text.slice(0, 20)} 正在添加粘贴的文本...`;
+      attachments.appendChild(card);
+      sendBtn.disabled = true;
+      setTimeout(() => {
+        card.textContent = `${text.slice(0, 20)} 粘贴的文本`;
+        sendBtn.disabled = false;
+      }, 350);
+    });
+    sendBtn.addEventListener('click', () => {
+      if (sendBtn.disabled) return;
+      sendClicks++;
+    });
+
+    const adapter = setupChatGptAdapter();
+    const captured1 = await adapter.insertText('<function_result>RESULT_ONE_27K</function_result>', { source: 'tool-result', label: '工具结果#1' });
+    const captured2 = await adapter.insertText('<function_result>RESULT_TWO_13K</function_result>', { source: 'tool-result', label: '工具结果#2' });
+    assert(captured1 && captured2, 'tool results should be captured as chips');
+    assert(chipIsPresent(), 'chips should be present before submit');
+
+    const submitted = await adapter.submitForm();
+    assert(submitted, 'submitForm should succeed after waiting for pasted-text attachment to finish');
+    assert(pastedCards === 1, `expected exactly 1 pasted-text card, got ${pastedCards}`);
+    assert(sendClicks === 1, `expected exactly 1 send click, got ${sendClicks}`);
+    assert(!chipIsPresent(), 'chips must be consumed and not restored after pasted-text card succeeded');
+    await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: manual Send click with pending chips and Pasted-text attachment sends once without duplicating cards', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/pasted-text-manual');
+    document.body.innerHTML = `
+      <main>
+        <form data-chatgpt-composer="true">
+          <div class="attachments"></div>
+          <div data-composer-markdown="true" contenteditable="true" role="textbox">继续</div>
+          <button type="submit" aria-label="发送提示">Send</button>
+        </form>
+      </main>
+    `;
+    const form = document.querySelector<HTMLFormElement>('form[data-chatgpt-composer]')!;
+    const attachments = form.querySelector<HTMLElement>('.attachments')!;
+    const editor = form.querySelector<HTMLElement>('[contenteditable="true"]')!;
+    const sendBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    Object.assign(sendBtn.style, { width: '36px', height: '36px', display: 'inline-block' });
+
+    let pastedCards = 0;
+    let sendClicks = 0;
+    editor.addEventListener('paste', (event: Event) => {
+      const text = (event as ClipboardEvent).clipboardData?.getData('text/plain') ?? '';
+      if (!text) return;
+      event.preventDefault();
+      pastedCards++;
+      const card = document.createElement('div');
+      card.textContent = '正在添加粘贴的文本...';
+      attachments.appendChild(card);
+      sendBtn.disabled = true;
+      setTimeout(() => {
+        card.textContent = '粘贴的文本';
+        sendBtn.disabled = false;
+      }, 250);
+    });
+    sendBtn.addEventListener('click', () => {
+      if (sendBtn.disabled) return;
+      sendClicks++;
+    });
+
+    const adapter = setupChatGptAdapter();
+    await adapter.insertText('<function_result>LARGE_MANUAL_PAYLOAD</function_result>', { source: 'tool-result', label: '工具结果#1' });
+    assert(chipIsPresent(), 'chip should be present before manual send click');
+
+    const clickEv = new MouseEvent('click', { bubbles: true, cancelable: true });
+    (clickEv as any).__simTrusted = true;
+    sendBtn.dispatchEvent(clickEv);
+    await waitFor(() => sendClicks === 1, 4000, 'manual send after pasted-text card');
+    await sleep(200);
+    assert(pastedCards === 1, `expected 1 pasted-text card on manual send, got ${pastedCards}`);
+    assert(sendClicks === 1, `expected 1 send click on manual send, got ${sendClicks}`);
+    assert(!chipIsPresent(), 'chip must remain consumed after manual send');
+    await adapter.cleanup();
+  });
+
   window.__testResults = results;
   window.__testsDone = true;
 }
