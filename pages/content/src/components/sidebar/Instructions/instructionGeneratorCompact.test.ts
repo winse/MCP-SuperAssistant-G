@@ -10,9 +10,14 @@ import {
   generateInstructionsCompact,
   oneLiner,
   partitionToolsForCompactIndex,
+  summarizeCompactToolVisibility,
 } from './instructionGeneratorCompact';
-import { buildRtkInstructions } from './rtkInstructions';
-import { buildWebCodexFileEditGuidance } from './webcodexInstructions';
+import { buildRtkInstructions, resolveWebCodexRtkTools } from './rtkInstructions';
+import {
+  buildWebCodexFileEditGuidance,
+  readRunShellDefaultTimeoutSecs,
+  resolveWebCodexFileTools,
+} from './webcodexInstructions';
 import { generateInstructionsForMode } from './instructionPipeline';
 
 const makeWebCodexTools = () => [
@@ -95,7 +100,7 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
   (globalThis as any).location = { hostname: 'gemini.google.com' };
   try {
     const out = generateInstructionsCompact(makeWebCodexTools(), '', false, false);
-    assert.ok(out.length < 3020, `expected compact prompt < 3020 chars, got ${out.length}`);
+    assert.ok(out.length < 3070, `expected compact prompt < 3070 chars, got ${out.length}`);
     assert.ok(out.includes('WEBCODEX RULES'));
     assert.ok(
       out.includes(
@@ -116,7 +121,11 @@ test('generateInstructionsCompact stays lean on Gemini and avoids legacy json fe
     assert.ok(out.includes("omit optional params you don't need (e.g. purpose)"));
     assert.ok(out.includes('More webcodex.* (12):'));
     assert.ok(out.includes('`shell:"bash"`+`<<\'EOF\'`'));
-    assert.ok(out.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+    assert.ok(
+      out.includes(
+        "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+      ),
+    );
   } finally {
     (globalThis as any).location = prevLocation;
   }
@@ -185,10 +194,12 @@ test('generateInstructionReminder handles empty tools and optional RTK hint', ()
   const extremeWithRtk = generateInstructionReminder(extremeTools, true);
   assert.ok(extremeWithRtk.length < 850, `expected 150-char tool reminder with RTK < 850 chars, got ${extremeWithRtk.length}`);
   assert.ok(extremeWithRtk.includes('available via tool_lookup') || extremeWithRtk.includes('more via tool_lookup'));
+  assert.ok(extremeWithRtk.includes('Bare tool_lookup/get_tool_schema'));
 
   const extremeOnlyOne = [{ name: 's.' + 'z'.repeat(148), schema: '{}', description: 'Single 150-char tool.' }];
   const extremeNoRtk = generateInstructionReminder(extremeOnlyOne, false);
   assert.ok(extremeNoRtk.length < 760, `expected single 150-char tool reminder < 760 chars, got ${extremeNoRtk.length}`);
+  assert.ok(extremeNoRtk.includes('Bare tool_lookup/get_tool_schema'));
 });
 
 test('formatCompactParamSignature extracts concise required signatures while stripping _wc', () => {
@@ -497,7 +508,11 @@ test('WebCodex search/read/edit rules adapt independently to disabled tools and 
   assert.ok(!guidanceNoScript.includes('run_script'), 'disabled run_script must not be referenced');
   assert.ok(guidanceNoScript.includes('Split long scripts.'));
   assert.ok(guidanceNoScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
-  assert.ok(guidanceNoScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(
+    guidanceNoScript.includes(
+      "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+    ),
+  );
   assert.ok(guidanceNoScript.includes('verify edits in same call') && !guidanceNoScript.includes("@'...'@"));
 
   assert.equal(
@@ -567,7 +582,11 @@ test('Full prompt run_script guidance switches with availability and keeps long/
   const withScript = withHost('gemini.google.com', () => generateInstructionsForMode('full', fullModeTools(), '', false, false));
   assert.ok(withScript.includes('Large/nested-quote scripts (read/parse/edit): `webcodex.run_script`.'));
   assert.ok(withScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
-  assert.ok(withScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(
+    withScript.includes(
+      "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+    ),
+  );
   assert.ok(withScript.includes('No long/quoted `python -c`'));
   assert.ok(withScript.includes("`replace/split/join` or `r'...'`; verify edits in same call"));
   assert.ok(!withScript.includes('prefer python -c'));
@@ -584,7 +603,11 @@ test('Full prompt run_script guidance switches with availability and keeps long/
   assert.ok(withoutScript.includes('Split long scripts.'));
   assert.ok(!withoutScript.includes('webcodex.run_script'), 'disabled run_script must never be named');
   assert.ok(withoutScript.includes('`shell:"bash"`+`<<\'EOF\'`'));
-  assert.ok(withoutScript.includes('Default PowerShell: omit `shell`, pipe a multiline here-string to `python -`'));
+  assert.ok(
+    withoutScript.includes(
+      "Default PowerShell: omit `shell`, use a multiline single-quoted here-string (col-0 `'@`) to write files or pipe to `python -`",
+    ),
+  );
 });
 
 test('Full prompt RTK section follows the RTK toggle and the run_process-only / slow-build / failure-log rules', () => {
@@ -648,4 +671,545 @@ test('Full prompt keeps WebCodex-only rules out of non-WebCodex servers even whe
   assert.ok(!full.includes('WEBCODEX RULES'));
   assert.ok(!full.includes('RTK OUTPUT COMPRESSION'));
   assert.ok(!full.includes('webcodex.'));
+});
+
+const makeRunShellSchema = (defaultTimeoutSecs?: unknown) =>
+  JSON.stringify({
+    type: 'object',
+    properties: {
+      project: { type: 'string', description: 'Configured project id.' },
+      command: { type: 'string', description: 'Shell command to run.' },
+      timeout_secs:
+        defaultTimeoutSecs === undefined
+          ? { type: 'integer', minimum: 1 }
+          : { type: 'integer', default: defaultTimeoutSecs, minimum: 1 },
+    },
+    required: ['project', 'command'],
+  });
+
+const withRunShellTimeout = <T extends { name: string; schema: string }>(
+  tools: T[],
+  defaultTimeoutSecs?: unknown,
+): T[] =>
+  tools.map(tool =>
+    /(?:^|\.|__)run_shell$/.test(tool.name)
+      ? { ...tool, schema: makeRunShellSchema(defaultTimeoutSecs) }
+      : tool,
+  );
+
+test('WebCodex run_shell short default timeout (v0.5.0 = 60s) adds timeout_secs guidance across Compact, Full, and Reminder', () => {
+  const v050Tools = withRunShellTimeout(makeWebCodexTools(), 60);
+
+  const resolved = resolveWebCodexFileTools(v050Tools);
+  assert.equal(resolved?.runShellDefaultTimeoutSecs, 60);
+
+  const guidance = buildWebCodexFileEditGuidance(v050Tools);
+  assert.ok(
+    guidance.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
+  );
+
+  const compact = withHost('gemini.google.com', () => generateInstructionsCompact(v050Tools, '', false, false));
+  assert.ok(
+    compact.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
+  );
+  assert.ok(compact.length < 3200, `expected v0.5.0 compact prompt < 3200 chars, got ${compact.length}`);
+
+  const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', v050Tools, '', false, false));
+  assert.ok(
+    full.includes('Default `timeout_secs` is 60s; pass `timeout_secs` (e.g. 300-1800) for slow tests/builds.'),
+  );
+
+  const reminderNoRtk = generateInstructionReminder(v050Tools, false);
+  assert.ok(reminderNoRtk.includes('timeout_secs') && reminderNoRtk.includes('60s'));
+  assert.ok(reminderNoRtk.length < 760, `expected v0.5.0 reminder (no RTK) < 760 chars, got ${reminderNoRtk.length}`);
+
+  const reminderWithRtk = generateInstructionReminder(v050Tools, true);
+  assert.ok(reminderWithRtk.includes('timeout_secs') && reminderWithRtk.includes('60s'));
+  assert.ok(reminderWithRtk.length < 850, `expected v0.5.0 reminder (RTK) < 850 chars, got ${reminderWithRtk.length}`);
+});
+
+test('WebCodex v0.5.1+ cli default timeout (600s) omits the short-timeout guidance with zero extra overhead', () => {
+  const prefixedV051 = withRunShellTimeout(makeWebCodex051CliTools('webcodex.'), 600);
+  const unqualifiedV051 = withRunShellTimeout(makeWebCodex051CliTools(''), 600);
+
+  for (const tools of [prefixedV051, unqualifiedV051]) {
+    const resolved = resolveWebCodexFileTools(tools);
+    assert.equal(resolved?.runShellDefaultTimeoutSecs, 600);
+
+    const guidance = buildWebCodexFileEditGuidance(tools);
+    assert.ok(!guidance.includes('timeout_secs'), '600s default should not add short-timeout warning');
+
+    const compact = withHost('gemini.google.com', () => generateInstructionsCompact(tools, '', false, false));
+    assert.ok(!compact.includes('Default `timeout_secs`'));
+
+    const full = withHost('gemini.google.com', () => generateInstructionsForMode('full', tools, '', false, false));
+    assert.ok(!full.includes('Default `timeout_secs`'));
+
+    const reminder = generateInstructionReminder(tools, true);
+    assert.ok(!reminder.includes('timeout_secs'));
+  }
+});
+
+test('readRunShellDefaultTimeoutSecs and short-timeout guidance handle schema edge cases and non-WebCodex isolation', () => {
+  // Custom short default uses the schema value verbatim; boundary 61s does not trigger.
+  const custom30 = withRunShellTimeout(makeWebCodexTools(), 30);
+  assert.ok(buildWebCodexFileEditGuidance(custom30).includes('Default `timeout_secs` is 30s;'));
+  const boundary61 = withRunShellTimeout(makeWebCodexTools(), 61);
+  assert.ok(!buildWebCodexFileEditGuidance(boundary61).includes('timeout_secs'));
+
+  // Falls back to input_schema object when schema string is absent or malformed JSON.
+  const fallbackTool = {
+    name: 'webcodex.run_shell',
+    schema: '{invalid json',
+    input_schema: {
+      type: 'object',
+      properties: { timeout_secs: { type: 'integer', default: 60 } },
+    },
+  };
+  assert.equal(readRunShellDefaultTimeoutSecs(fallbackTool), 60);
+  assert.ok(
+    buildWebCodexFileEditGuidance([
+      { name: 'webcodex.list_projects', schema: '{}', description: 'List projects.' },
+      fallbackTool,
+    ]).includes('Default `timeout_secs` is 60s;'),
+  );
+
+  // Missing / invalid / non-positive defaults stay silent and never throw.
+  for (const badDefault of [undefined, 0, -5, '60', null, true]) {
+    const badTools = withRunShellTimeout(makeWebCodexTools(), badDefault);
+    assert.equal(resolveWebCodexFileTools(badTools)?.runShellDefaultTimeoutSecs, undefined);
+    assert.ok(!buildWebCodexFileEditGuidance(badTools).includes('timeout_secs'));
+  }
+  assert.equal(readRunShellDefaultTimeoutSecs({ name: 'webcodex.run_shell', schema: '{broken' }), undefined);
+
+  // Disabled run_shell never mentions timeout_secs.
+  const noRunShell = withRunShellTimeout(makeWebCodexTools(), 60).filter(t => t.name !== 'webcodex.run_shell');
+  assert.ok(!buildWebCodexFileEditGuidance(noRunShell).includes('timeout_secs'));
+
+  // Non-WebCodex server with a 60s run_shell (even alongside generic list_projects / read_files)
+  // remains completely unaffected across Compact, Full, and Reminder.
+  for (const nonWebCodex of [
+    [
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+      { name: 'read_file', schema: '{}', description: 'Read a file.' },
+    ],
+    [
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ],
+    [
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'read_files', schema: '{}', description: 'Read files.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ],
+  ]) {
+    assert.equal(resolveWebCodexFileTools(nonWebCodex), null);
+    assert.equal(buildWebCodexFileEditGuidance(nonWebCodex), '');
+    const compactOut = withHost('gemini.google.com', () => generateInstructionsCompact(nonWebCodex, '', false, false));
+    assert.ok(!compactOut.includes('WEBCODEX RULES'));
+    assert.ok(!compactOut.includes('Default `timeout_secs`'));
+    const fullOut = withHost('gemini.google.com', () => generateInstructionsForMode('full', nonWebCodex, '', false, false));
+    assert.ok(!fullOut.includes('WEBCODEX RULES'));
+    assert.ok(!fullOut.includes('Default `timeout_secs`'));
+    const reminderOut = generateInstructionReminder(nonWebCodex, true);
+    assert.ok(!reminderOut.includes('timeout_secs'));
+    assert.ok(!reminderOut.includes('WebCodex'));
+  }
+
+  // When an explicit webcodex namespace exists (even with all guided/runner tools disabled),
+  // never fall back to unrelated unqualified tools that happen to share WebCodex base names.
+  for (const prefix of ['webcodex.', 'mcp__webcodex__']) {
+    const disabledNamedWithUnqualified = [
+      { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'edit_project_files', schema: '{}', description: 'Edit files.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ];
+    assert.equal(resolveWebCodexFileTools(disabledNamedWithUnqualified), null);
+    assert.equal(buildWebCodexFileEditGuidance(disabledNamedWithUnqualified), '');
+    assert.equal(resolveWebCodexRtkTools(disabledNamedWithUnqualified), null);
+    assert.equal(buildRtkInstructions(disabledNamedWithUnqualified), '');
+
+    const compactIsolated = withHost('gemini.google.com', () =>
+      generateInstructionsCompact(disabledNamedWithUnqualified, '', false, true),
+    );
+    assert.ok(!compactIsolated.includes('WEBCODEX RULES'));
+    assert.ok(!compactIsolated.includes('Default `timeout_secs`'));
+    assert.ok(!compactIsolated.includes('RTK OUTPUT COMPRESSION'));
+
+    const fullIsolated = withHost('gemini.google.com', () =>
+      generateInstructionsForMode('full', disabledNamedWithUnqualified, '', false, true),
+    );
+    assert.ok(!fullIsolated.includes('WEBCODEX RULES'));
+    assert.ok(!fullIsolated.includes('Default `timeout_secs`'));
+    assert.ok(!fullIsolated.includes('RTK OUTPUT COMPRESSION'));
+
+    const reminderIsolated = generateInstructionReminder(disabledNamedWithUnqualified, true);
+    assert.ok(!reminderIsolated.includes('timeout_secs'));
+    assert.ok(!reminderIsolated.includes('WebCodex'));
+    assert.ok(!reminderIsolated.includes('RTK:'));
+
+    // Also block unqualified fallback when explicit WebCodex exposes only non-runner guided tools
+    // or when the unqualified server advertises work_on_project + run_shell/run_process.
+    const editOnlyNamedWithUnqualified = [
+      { name: `${prefix}edit_project_files`, schema: '{}', description: 'Edit files.' },
+      { name: 'list_projects', schema: '{}', description: 'List projects.' },
+      { name: 'edit_project_files', schema: '{}', description: 'Other edit files.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+    ];
+    assert.deepEqual(resolveWebCodexFileTools(editOnlyNamedWithUnqualified), {
+      editProjectFiles: `${prefix}edit_project_files`,
+    });
+    assert.equal(resolveWebCodexRtkTools(editOnlyNamedWithUnqualified), null);
+    assert.equal(buildRtkInstructions(editOnlyNamedWithUnqualified), '');
+    const reminderEditOnly = generateInstructionReminder(editOnlyNamedWithUnqualified, true);
+    assert.ok(!reminderEditOnly.includes('RTK:'));
+    assert.ok(!reminderEditOnly.includes('timeout_secs'));
+
+    const namedWithUnqualifiedV050 = [
+      { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+      { name: 'work_on_project', schema: '{}', description: 'Open project session.' },
+      { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+      { name: 'run_process', schema: '{}', description: 'Run a process.' },
+    ];
+    assert.equal(resolveWebCodexFileTools(namedWithUnqualifiedV050), null);
+    assert.equal(resolveWebCodexRtkTools(namedWithUnqualifiedV050), null);
+
+    // Compact partitioning also ignores unrelated unqualified groups when an explicit WebCodex
+    // namespace is present (10 total tools stay inline instead of triggering WebCodex deferral).
+    const mixedPartitionTools = [
+      { name: `${prefix}observe_jobs`, schema: '{}', description: 'Observe background jobs.' },
+      ...makeWebCodex051CliTools(''),
+    ];
+    const mixedPartition = partitionToolsForCompactIndex(mixedPartitionTools);
+    assert.equal(mixedPartition.core.length, mixedPartitionTools.length);
+    assert.deepEqual(mixedPartition.deferredGroups, []);
+  }
+
+  // Unqualified real WebCodex surfaces (v0.5.0 with work_on_project, or v0.5.1 with
+  // list_projects + edit_project_files) still detect 60s vs 600s accurately.
+  const unqualifiedV050 = [
+    { name: 'work_on_project', schema: '{}', description: 'Open project session.' },
+    { name: 'run_shell', schema: makeRunShellSchema(60), description: 'Run a shell command.' },
+  ];
+  assert.equal(resolveWebCodexFileTools(unqualifiedV050)?.runShellDefaultTimeoutSecs, 60);
+  assert.ok(buildWebCodexFileEditGuidance(unqualifiedV050).includes('Default `timeout_secs` is 60s;'));
+
+  const unqualified60 = withRunShellTimeout(makeWebCodex051CliTools(''), 60);
+  assert.equal(resolveWebCodexFileTools(unqualified60)?.runShellDefaultTimeoutSecs, 60);
+  assert.ok(buildWebCodexFileEditGuidance(unqualified60).includes('Default `timeout_secs` is 60s;'));
+});
+
+// ---------------------------------------------------------------------------
+// Issue #13: ordinary MCP tools must not be starved by the old 4-tool fallback.
+// ---------------------------------------------------------------------------
+
+const makeFilesystemTools = (prefix = 'filesystem.') =>
+  [
+    'read_text_file',
+    'read_multiple_files',
+    'read_media_file',
+    'read_file',
+    'write_file',
+    'edit_file',
+    'create_directory',
+    'list_directory',
+    'directory_tree',
+    'move_file',
+    'search_files',
+    'get_file_info',
+    'list_allowed_directories',
+    'append_file',
+    'copy_file',
+    'delete_file',
+  ].map(name => ({ name: `${prefix}${name}`, schema: '{}', description: `${name} tool.` }));
+
+test('Issue #13 16 filesystem tools + commands.run_process are all inlined in compact core', () => {
+  const tools = [
+    ...makeFilesystemTools(),
+    { name: 'commands.run_process', schema: '{}', description: 'Run a process.' },
+  ];
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+
+  assert.equal(core.length, 17);
+  assert.equal(deferredGroups.length, 0);
+  assert.deepEqual(core.map(t => t.name).sort(), tools.map(t => t.name).sort());
+});
+
+test('WebCodex 17 + filesystem 16 yields a 21-tool compact core and keeps WebCodex deferred', () => {
+  const tools = [...makeWebCodexTools(), ...makeFilesystemTools()];
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+
+  assert.equal(core.length, 21);
+  assert.equal(core.filter(t => t.name.startsWith('webcodex.')).length, 5);
+  assert.equal(core.filter(t => t.name.startsWith('filesystem.')).length, 16);
+
+  const deferredFull = deferredGroups.flatMap(g => g.fullNames);
+  assert.equal(deferredFull.length, 12);
+  assert.ok(deferredFull.every(name => name.startsWith('webcodex.')));
+
+  const webcodexDeferred = deferredGroups.find(g => g.prefix === 'webcodex.');
+  assert.ok(webcodexDeferred);
+  assert.equal(webcodexDeferred.names.length, webcodexDeferred.fullNames.length);
+  assert.ok(webcodexDeferred.names.includes('edit_project_files'));
+  assert.ok(webcodexDeferred.fullNames.includes('webcodex.edit_project_files'));
+
+  // Every enabled tool appears exactly once across core and deferred.
+  assert.equal(new Set([...core.map(t => t.name), ...deferredFull]).size, tools.length);
+  assert.equal(core.length + deferredFull.length, tools.length);
+});
+
+test('Browser keeps its 6-tool curated core even when the whole tool set is small', () => {
+  const tools = [
+    'browser_list_tabs',
+    'browser_read_tab',
+    'browser_click',
+    'browser_type',
+    'browser_navigate',
+    'browser_screenshot',
+    'browser_scroll',
+    'browser_wait_for_selector',
+  ].map(name => ({ name, schema: '{}', description: `${name} tool.` }));
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.deepEqual(
+    core.map(t => t.name),
+    [
+      'browser_list_tabs',
+      'browser_read_tab',
+      'browser_click',
+      'browser_type',
+      'browser_navigate',
+      'browser_screenshot',
+    ],
+  );
+  assert.equal(deferredGroups.length, 1);
+  assert.equal(deferredGroups[0].prefix, 'browser_');
+  assert.deepEqual([...deferredGroups[0].fullNames].sort(), ['browser_scroll', 'browser_wait_for_selector']);
+});
+
+test('explicit WebCodex namespace prevents unqualified ordinary tools from using the curated WebCodex path', () => {
+  const tools = [
+    { name: 'mcp__webcodex__observe_jobs', schema: '{}', description: 'Observe background jobs.' },
+    ...makeWebCodex051CliTools(''),
+    { name: 'other.read_file', schema: '{}', description: 'Read a file.' },
+    { name: 'other.write_file', schema: '{}', description: 'Write a file.' },
+  ];
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  const coreNames = core.map(t => t.name);
+
+  // The unqualified server is ordinary: every tool is inlined, not reduced to the
+  // curated WebCodex names or split into a bogus WebCodex deferred group. The
+  // singleton explicit namespace is also an ordinary subset (<=5 tools), so it is
+  // inlined too instead of being deferred.
+  assert.ok(coreNames.includes('run_shell'));
+  assert.ok(coreNames.includes('list_projects'));
+  assert.ok(coreNames.includes('edit_project_files'));
+  assert.ok(coreNames.includes('mcp__webcodex__observe_jobs'));
+  assert.equal(core.filter(t => !t.name.startsWith('mcp__webcodex__')).length, 11);
+
+  assert.deepEqual(deferredGroups, []);
+  assert.equal(core.length, tools.length);
+});
+
+const makeOrdinaryServer = (prefix: string) => [
+  ...Array.from({ length: 10 }, (_, index) => ({
+    name: `${prefix}read_${index + 1}`,
+    schema: '{}',
+    description: `Read variant ${index + 1}.`,
+  })),
+  { name: `${prefix}write_file`, schema: '{}', description: 'Write a file.' },
+  { name: `${prefix}edit_file`, schema: '{}', description: 'Edit a file.' },
+  { name: `${prefix}search_files`, schema: '{}', description: 'Search files.' },
+  { name: `${prefix}list_directory`, schema: '{}', description: 'List a directory.' },
+];
+
+test('>25 ordinary tools across two servers enforce a fair, diverse, deterministic 25-tool core budget', () => {
+  const tools = [...makeOrdinaryServer('alpha.'), ...makeOrdinaryServer('beta.')];
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+
+  assert.equal(core.length, 25);
+  const coreNames = new Set(core.map(t => t.name));
+
+  // Registration order starts with alpha's 10 reads and beta's first 11 reads; a
+  // naive first-N policy would drop every write/edit/search. Diversity ordering
+  // must keep them.
+  for (const prefix of ['alpha.', 'beta.']) {
+    for (const base of ['write_file', 'edit_file', 'search_files']) {
+      assert.ok(coreNames.has(`${prefix}${base}`), `${prefix}${base} must stay in core`);
+    }
+  }
+
+  const alphaCore = core.filter(t => t.name.startsWith('alpha.')).length;
+  const betaCore = core.filter(t => t.name.startsWith('beta.')).length;
+  assert.ok(Math.abs(alphaCore - betaCore) <= 1, `unfair allocation: alpha=${alphaCore}, beta=${betaCore}`);
+
+  const deferredFull = deferredGroups.flatMap(g => g.fullNames);
+  assert.equal(deferredFull.length, 3);
+  assert.ok(deferredGroups.every(g => g.fullNames.length === g.names.length));
+
+  // Exact-once coverage.
+  assert.equal(new Set([...core.map(t => t.name), ...deferredFull]).size, tools.length);
+  assert.equal(core.length + deferredFull.length, tools.length);
+
+  // Determinism: reversing registration order must not change the selected set.
+  const reversed = partitionToolsForCompactIndex([...tools].reverse());
+  assert.deepEqual([...reversed.core.map(t => t.name)].sort(), [...core.map(t => t.name)].sort());
+  assert.deepEqual(
+    [...reversed.deferredGroups.flatMap(g => g.fullNames)].sort(),
+    [...deferredFull].sort(),
+  );
+});
+
+const makeCamelCaseOrdinaryServer = (prefix: string) => [
+  ...Array.from({ length: 12 }, (_, index) => ({
+    name: `${prefix}readItem${index + 1}`,
+    schema: '{}',
+    description: `Read item ${index + 1}.`,
+  })),
+  { name: `${prefix}writeFile`, schema: '{}', description: 'Write a file.' },
+  { name: `${prefix}editFile`, schema: '{}', description: 'Edit a file.' },
+  { name: `${prefix}searchFiles`, schema: '{}', description: 'Search files.' },
+];
+
+test('camelCase operation names keep write/edit/search tools in the 25-tool core', () => {
+  const tools = [...makeCamelCaseOrdinaryServer('alpha.'), ...makeCamelCaseOrdinaryServer('beta.')];
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+
+  assert.equal(core.length, 25);
+  const coreNames = new Set(core.map(t => t.name));
+  for (const prefix of ['alpha.', 'beta.']) {
+    for (const base of ['writeFile', 'editFile', 'searchFiles']) {
+      assert.ok(coreNames.has(`${prefix}${base}`), `${prefix}${base} must stay in core`);
+    }
+  }
+
+  const deferredFull = deferredGroups.flatMap(g => g.fullNames);
+  assert.equal(deferredFull.length, 5);
+  assert.equal(new Set([...core.map(t => t.name), ...deferredFull]).size, tools.length);
+  assert.equal(core.length + deferredFull.length, tools.length);
+
+  const reversed = partitionToolsForCompactIndex([...tools].reverse());
+  assert.deepEqual([...reversed.core.map(t => t.name)].sort(), [...core.map(t => t.name)].sort());
+  assert.deepEqual([...reversed.deferredGroups.flatMap(g => g.fullNames)].sort(), [...deferredFull].sort());
+});
+
+test('small WebCodex subsets use ordinary allocation and stay fully inline', () => {
+  const tools = [
+    { name: 'webcodex.run_shell', schema: '{}', description: 'Run a shell command.' },
+    { name: 'webcodex.run_script', schema: '{}', description: 'Run a script.' },
+    { name: 'webcodex.edit_project_files', schema: '{}', description: 'Edit project files.' },
+    ...Array.from({ length: 8 }, (_, index) => ({
+      name: `ordinary.tool_${index + 1}`,
+      schema: '{}',
+      description: `Ordinary tool ${index + 1}.`,
+    })),
+  ];
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.equal(core.length, tools.length);
+  assert.deepEqual(deferredGroups, []);
+  assert.ok(core.some(t => t.name === 'webcodex.edit_project_files'));
+});
+
+test('singleton explicit WebCodex namespace plus ten ordinary tools stays fully inline', () => {
+  const tools = [
+    { name: 'mcp__webcodex__observe_jobs', schema: '{}', description: 'Observe jobs.' },
+    ...Array.from({ length: 10 }, (_, index) => ({
+      name: `ordinary.tool_${index + 1}`,
+      schema: '{}',
+      description: `Ordinary tool ${index + 1}.`,
+    })),
+  ];
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.equal(core.length, tools.length);
+  assert.deepEqual(deferredGroups, []);
+  assert.ok(core.some(t => t.name === 'mcp__webcodex__observe_jobs'));
+});
+
+test('large non-whitelist WebCodex groups fall back to five operation-diverse core tools', () => {
+  const tools = [
+    'observe_jobs',
+    'stop_job',
+    'read_tool_manifest',
+    'call_runtime_tool',
+    'find_definition',
+    'find_references',
+  ].map(base => ({ name: `webcodex.${base}`, schema: '{}', description: `${base} tool.` }));
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.equal(core.length, 5);
+  const deferredFull = deferredGroups.flatMap(g => g.fullNames);
+  assert.equal(deferredFull.length, 1);
+  assert.equal(new Set([...core.map(t => t.name), ...deferredFull]).size, tools.length);
+  assert.equal(core.length + deferredFull.length, tools.length);
+  assert.ok(deferredGroups.every(g => g.names.length === g.fullNames.length));
+
+  // Selected and deferred never overlap by exact name.
+  const coreNames = new Set(core.map(t => t.name));
+  assert.ok(deferredFull.every(name => !coreNames.has(name)));
+});
+
+test('a 9-tool WebCodex surface containing all curated tools keeps five core', () => {
+  const curated = makeWebCodexTools().filter(t =>
+    ['list_projects', 'work_on_project', 'search_project_texts', 'read_files', 'run_shell'].includes(
+      t.name.replace(/^webcodex\./, ''),
+    ),
+  );
+  const extras = [
+    { name: 'webcodex.observe_jobs', schema: '{}', description: 'Observe jobs.' },
+    { name: 'webcodex.stop_job', schema: '{}', description: 'Stop a job.' },
+    { name: 'webcodex.read_tool_manifest', schema: '{}', description: 'Read the manifest.' },
+    { name: 'webcodex.call_runtime_tool', schema: '{}', description: 'Call a runtime tool.' },
+  ];
+  const tools = [...curated, ...extras];
+  assert.equal(tools.length, 9);
+
+  const { core, deferredGroups } = partitionToolsForCompactIndex(tools);
+  assert.equal(core.length, 5);
+  assert.deepEqual(
+    core.map(t => t.name.replace(/^webcodex\./, '')),
+    ['list_projects', 'work_on_project', 'search_project_texts', 'read_files', 'run_shell'],
+  );
+  assert.equal(deferredGroups.flatMap(g => g.fullNames).length, 4);
+});
+
+test('reminder omits over-budget core names without mislabelling them as deferred', () => {
+  const longName = 'server.' + 'r'.repeat(400);
+  const reminder = generateInstructionReminder([{ name: longName, schema: '{}', description: 'Long tool.' }], false);
+
+  assert.ok(reminder.length < 760, `expected reminder < 760 chars, got ${reminder.length}`);
+  assert.ok(reminder.includes('omitted for length'));
+  assert.ok(reminder.includes('still in initial prompt'));
+  assert.ok(reminder.includes('Bare tool_lookup/get_tool_schema for optional params'));
+  assert.ok(!reminder.includes('via tool_lookup'), 'core names omitted for length must not be presented as deferred');
+
+  // Real deferred tools keep the existing lookup wording and never claim omission.
+  const deferredReminder = generateInstructionReminder(makeWebCodexTools(), false);
+  assert.ok(deferredReminder.includes('(+12 more via tool_lookup)'));
+  assert.ok(!deferredReminder.includes('omitted for length'));
+});
+
+test('summarizeCompactToolVisibility reports core/deferred counts and full deferred names for the UI', () => {
+  const visibility = summarizeCompactToolVisibility(makeWebCodexTools(), 'compact');
+  assert.equal(visibility.coreCount, 5);
+  assert.equal(visibility.deferredCount, 12);
+  assert.ok(visibility.deferredToolNames.has('webcodex.edit_project_files'));
+  assert.ok(!visibility.deferredToolNames.has('webcodex.read_files'));
+
+  const issue13 = summarizeCompactToolVisibility(
+    [...makeFilesystemTools(), { name: 'commands.run_process', schema: '{}', description: 'Run a process.' }],
+    'compact',
+  );
+  assert.equal(issue13.coreCount, 17);
+  assert.equal(issue13.deferredCount, 0);
+  assert.equal(issue13.deferredToolNames.size, 0);
+
+  const full = summarizeCompactToolVisibility(makeWebCodexTools(), 'full');
+  assert.equal(full.coreCount, 0);
+  assert.equal(full.deferredCount, 0);
+  assert.equal(full.deferredToolNames.size, 0);
+  assert.equal(summarizeCompactToolVisibility([], 'compact').deferredCount, 0);
 });
