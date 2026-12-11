@@ -8,6 +8,12 @@ import ServerStatus from './ServerStatus/ServerStatus';
 import ConsentBanner from './ConsentBanner';
 import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
+import Projects from './Projects/Projects';
+import {
+  parseWebCodexProjectsResult,
+  resolveWebCodexListProjectsTool,
+  type WebCodexProject,
+} from './Projects/webcodexProjects';
 import Settings from './Settings/Settings';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { logMessage } from '@src/utils/helpers';
@@ -79,7 +85,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   const enabledToolsCount = useToolStore(
     state => state.availableTools.filter(tool => state.enabledTools.has(tool.name)).length,
   );
-  const totalToolsCount = useToolStore(state => state.availableTools.length);
+  const allAdvertisedTools = useToolStore(state => state.availableTools);
+  const totalToolsCount = allAdvertisedTools.length;
 
   // Error states that could block rendering
   const [initializationError, setInitializationError] = useState<string | null>(null);
@@ -105,6 +112,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
       // Provide fallback methods
       communicationMethods = {
         availableTools: [],
+        callTool: async () => { throw new Error('Extension context invalidated'); },
         sendMessage: async () => 'Extension context invalidated',
         refreshTools: async () => [],
         forceReconnect: async () => false,
@@ -117,6 +125,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
       // Provide safe fallback methods for any other error
       communicationMethods = {
         availableTools: [],
+        callTool: async () => { throw new Error('Communication error'); },
         sendMessage: async () => 'Communication error',
         refreshTools: async () => [],
         forceReconnect: async () => false,
@@ -130,6 +139,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   // Always render immediately - use safe defaults for all communication methods
   const serverStatus = connectionStatus || communicationMethods?.serverStatus || 'disconnected';
   const availableTools = communicationMethods?.availableTools || [];
+  const callTool = communicationMethods?.callTool;
   const sendMessage = communicationMethods?.sendMessage || (async () => 'Communication not available');
   const refreshTools = communicationMethods?.refreshTools || (async () => []);
   const forceReconnect = communicationMethods?.forceReconnect || (async () => false);
@@ -278,7 +288,69 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   }, [sidebarVisible, isMinimized, isPushMode, sidebarWidth]);
 
   // Local UI state that doesn't need to be in the store
-  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'settings'>('availableTools');
+  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'projects' | 'settings'>('availableTools');
+  const [webcodexProjects, setWebcodexProjects] = useState<WebCodexProject[]>([]);
+  const [isLoadingProjects, setIsLoadingProjects] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const projectsLoadedToolRef = useRef<string | null>(null);
+  const projectsRequestIdRef = useRef(0);
+
+  const listProjectsToolName = useMemo(
+    () => resolveWebCodexListProjectsTool(allAdvertisedTools),
+    [allAdvertisedTools],
+  );
+
+  const fetchWebCodexProjects = useCallback(async () => {
+    if (serverStatus !== 'connected' || !listProjectsToolName || !callTool) {
+      return;
+    }
+
+    const requestId = ++projectsRequestIdRef.current;
+    setIsLoadingProjects(true);
+    setProjectsError(null);
+    try {
+      const raw = await callTool(listProjectsToolName, {});
+      if (requestId !== projectsRequestIdRef.current) return;
+      const parsed = parseWebCodexProjectsResult(raw);
+      if (parsed.error) {
+        setProjectsError(parsed.error);
+      } else {
+        setWebcodexProjects(parsed.projects);
+        projectsLoadedToolRef.current = listProjectsToolName;
+      }
+    } catch (error) {
+      if (requestId !== projectsRequestIdRef.current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      setProjectsError(message);
+      logMessage(`[Sidebar] Failed to load WebCodex projects: ${message}`);
+    } finally {
+      if (requestId === projectsRequestIdRef.current) {
+        setIsLoadingProjects(false);
+      }
+    }
+  }, [serverStatus, listProjectsToolName, callTool]);
+
+  useEffect(() => {
+    if (serverStatus !== 'connected' || !listProjectsToolName) {
+      projectsLoadedToolRef.current = null;
+      if (serverStatus !== 'connected') {
+        setProjectsError(null);
+      }
+      return;
+    }
+    if (projectsLoadedToolRef.current !== listProjectsToolName) {
+      fetchWebCodexProjects();
+    }
+  }, [serverStatus, listProjectsToolName, fetchWebCodexProjects]);
+
+  const handleInsertProject = useCallback(
+    (project: WebCodexProject) => {
+      const refText = project.id || project.name;
+      if (!refText) return;
+      adapter.insertTextIntoInput(refText);
+    },
+    [adapter],
+  );
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
   const [isInputMinimized, setIsInputMinimized] = useState(false);
@@ -645,7 +717,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
   const tabClass = (active: boolean) =>
     cn(
-      'py-2 px-3 text-xs font-medium border-b-2 transition-colors duration-150',
+      'py-2 px-2.5 text-xs font-medium border-b-2 whitespace-nowrap transition-colors duration-150',
       active
         ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400'
         : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
@@ -810,6 +882,28 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   <button className={tabClass(activeTab === 'instructions')} onClick={() => setActiveTab('instructions')}>
                     {t('sidebar.tabInstructions')}
                   </button>
+                  <button
+                    className={tabClass(activeTab === 'projects')}
+                    onClick={() => {
+                      setActiveTab('projects');
+                      if (
+                        serverStatus === 'connected' &&
+                        listProjectsToolName &&
+                        webcodexProjects.length === 0 &&
+                        !isLoadingProjects
+                      ) {
+                        fetchWebCodexProjects();
+                      }
+                    }}>
+                    {t('sidebar.tabProjects')}
+                    {webcodexProjects.length > 0 && (
+                      <span
+                        title={t('sidebar.projectsCountTooltip', { count: webcodexProjects.length })}
+                        className="ml-1.5 text-[10px] px-1.5 rounded-full bg-slate-100 dark:bg-slate-800 tabular-nums">
+                        {webcodexProjects.length}
+                      </span>
+                    )}
+                  </button>
                   <button className={tabClass(activeTab === 'settings')} onClick={() => setActiveTab('settings')}>
                     {t('sidebar.tabSettings')}
                   </button>
@@ -840,6 +934,23 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                   { hidden: activeTab !== 'instructions' },
                 )}>
                 <InstructionManager adapter={adapter} tools={formattedTools} />
+              </div>
+
+              {/* Projects */}
+              <div
+                className={cn(
+                  'h-full overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent',
+                  { hidden: activeTab !== 'projects' },
+                )}>
+                <Projects
+                  projects={webcodexProjects}
+                  isLoading={isLoadingProjects}
+                  error={projectsError}
+                  hasWebCodexTool={Boolean(listProjectsToolName)}
+                  isConnected={serverStatus === 'connected'}
+                  onRefresh={fetchWebCodexProjects}
+                  onInsertProject={handleInsertProject}
+                />
               </div>
 
               {/* Settings */}
