@@ -43,6 +43,31 @@ export function resolveWebCodexListProjectsTool(
   return null;
 }
 
+/**
+ * Build safe arguments for `list_projects` based on the advertised tool schema.
+ * Requests `include_git_summary: true` only when the schema explicitly declares it.
+ */
+export function buildWebCodexListProjectsArgs(
+  tool?: { schema?: string; inputSchema?: unknown } | null,
+): Record<string, unknown> {
+  if (!tool) return {};
+  let parsedSchema: unknown = tool.inputSchema;
+  if (!parsedSchema && typeof tool.schema === 'string' && tool.schema.trim()) {
+    try {
+      parsedSchema = JSON.parse(tool.schema);
+    } catch {
+      return {};
+    }
+  }
+  if (parsedSchema && typeof parsedSchema === 'object' && !Array.isArray(parsedSchema)) {
+    const props = (parsedSchema as Record<string, unknown>).properties;
+    if (props && typeof props === 'object' && !Array.isArray(props) && 'include_git_summary' in props) {
+      return { include_git_summary: true };
+    }
+  }
+  return {};
+}
+
 const readString = (obj: Record<string, unknown>, keys: string[]): string | undefined => {
   for (const key of keys) {
     const value = obj[key];
@@ -98,6 +123,8 @@ const normalizeProjectRecord = (item: unknown): WebCodexProject | null => {
     'id',
     'project_id',
     'projectId',
+    'agent_project_id',
+    'agentProjectId',
     'slug',
     'project',
     'key',
@@ -130,6 +157,10 @@ const normalizeProjectRecord = (item: unknown): WebCodexProject | null => {
       'device',
       'device_name',
       'deviceName',
+      'client_id',
+      'clientId',
+      'runner_id',
+      'runnerId',
       'host',
       'hostname',
       'machine',
@@ -139,10 +170,15 @@ const normalizeProjectRecord = (item: unknown): WebCodexProject | null => {
       'location',
     ]) || readNestedString(record, 'device', ['name', 'label', 'hostname']);
 
-  let status = readString(record, ['status', 'state']);
+  let status = readString(record, ['status', 'agent_status', 'agentStatus', 'state']);
   if (!status) {
     const activeSessions =
-      record.active_sessions ?? record.activeSessions ?? record.open_sessions ?? record.openSessions;
+      record.active_sessions ??
+      record.activeSessions ??
+      record.open_sessions ??
+      record.openSessions ??
+      record.active_jobs ??
+      record.activeJobs;
     if (typeof activeSessions === 'number' && activeSessions > 0) {
       status = `${activeSessions}`;
     } else if (Array.isArray(activeSessions) && activeSessions.length > 0) {
@@ -174,12 +210,25 @@ const normalizeProjectRecord = (item: unknown): WebCodexProject | null => {
 };
 
 const extractArrayFromObject = (value: unknown, depth = 0): unknown[] | null => {
-  if (depth > 4 || value == null) return null;
+  if (depth > 5 || value == null) return null;
   if (Array.isArray(value)) return value;
   if (typeof value !== 'object') return null;
 
   const record = value as Record<string, unknown>;
-  const containerKeys = ['projects', 'items', 'workspaces', 'data', 'list', 'results', 'result'];
+  const containerKeys = [
+    'projects',
+    'items',
+    'workspaces',
+    'output',
+    'data',
+    'list',
+    'results',
+    'result',
+    'payload',
+    'response',
+    'body',
+    'value',
+  ];
   for (const key of containerKeys) {
     if (key in record) {
       const candidate = record[key];
@@ -190,6 +239,15 @@ const extractArrayFromObject = (value: unknown, depth = 0): unknown[] | null => 
   }
 
   return null;
+};
+
+const extractEnvelopeError = (value: unknown): string | undefined => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.success === false) {
+    return readString(record, ['error', 'message']) || 'Failed to load projects';
+  }
+  return undefined;
 };
 
 const tryParseJson = (text: string): unknown | undefined => {
@@ -330,8 +388,13 @@ export function parseWebCodexProjectsResult(raw: unknown): ParsedProjectsResult 
       return { projects: [], error: errorText };
     }
 
-    // 1. Prefer structuredContent if the MCP server returned it
+    // 1. Prefer structuredContent if the MCP server returned it (WebCodex returns
+    //    `structuredContent: { success: true, output: { count, projects: [...] }, error: null }`)
     if (record.structuredContent !== undefined) {
+      const structuredError = extractEnvelopeError(record.structuredContent);
+      if (structuredError) {
+        return { projects: [], error: structuredError };
+      }
       const structuredArray = extractArrayFromObject(record.structuredContent);
       if (structuredArray) {
         const projects = dedupeProjects(
@@ -341,7 +404,11 @@ export function parseWebCodexProjectsResult(raw: unknown): ParsedProjectsResult 
       }
     }
 
-    // 2. Direct object/array payload (e.g. { projects: [...] })
+    // 2. Direct object/array payload (e.g. { output: { projects: [...] } } or { projects: [...] })
+    const directError = extractEnvelopeError(record);
+    if (directError) {
+      return { projects: [], error: directError };
+    }
     const directArray = extractArrayFromObject(record);
     if (directArray) {
       const projects = dedupeProjects(
@@ -366,6 +433,10 @@ export function parseWebCodexProjectsResult(raw: unknown): ParsedProjectsResult 
 
   const parsedJson = tryParseJson(text);
   if (parsedJson !== undefined) {
+    const jsonError = extractEnvelopeError(parsedJson);
+    if (jsonError) {
+      return { projects: [], error: jsonError };
+    }
     const jsonArray = extractArrayFromObject(parsedJson);
     if (jsonArray) {
       const projects = dedupeProjects(

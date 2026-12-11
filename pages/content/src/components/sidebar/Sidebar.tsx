@@ -10,6 +10,7 @@ import AvailableTools from './AvailableTools/AvailableTools';
 import InstructionManager from './Instructions/InstructionManager';
 import Projects from './Projects/Projects';
 import {
+  buildWebCodexListProjectsArgs,
   parseWebCodexProjectsResult,
   resolveWebCodexListProjectsTool,
   type WebCodexProject,
@@ -300,6 +301,11 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     [allAdvertisedTools],
   );
 
+  const listProjectsTool = useMemo(
+    () => (listProjectsToolName ? allAdvertisedTools.find(tool => tool.name === listProjectsToolName) ?? null : null),
+    [allAdvertisedTools, listProjectsToolName],
+  );
+
   const fetchWebCodexProjects = useCallback(async () => {
     if (serverStatus !== 'connected' || !listProjectsToolName || !callTool) {
       return;
@@ -309,12 +315,17 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     setIsLoadingProjects(true);
     setProjectsError(null);
     try {
-      const raw = await callTool(listProjectsToolName, {});
+      const args = buildWebCodexListProjectsArgs(listProjectsTool);
+      const raw = await callTool(listProjectsToolName, args);
       if (requestId !== projectsRequestIdRef.current) return;
       const parsed = parseWebCodexProjectsResult(raw);
       if (parsed.error) {
         setProjectsError(parsed.error);
       } else {
+        if (parsed.projects.length === 0) {
+          const preview = typeof raw === 'string' ? raw.slice(0, 200) : JSON.stringify(raw)?.slice(0, 300);
+          logMessage(`[Sidebar] ${listProjectsToolName} returned 0 projects; raw preview: ${preview}`);
+        }
         setWebcodexProjects(parsed.projects);
         projectsLoadedToolRef.current = listProjectsToolName;
       }
@@ -328,7 +339,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
         setIsLoadingProjects(false);
       }
     }
-  }, [serverStatus, listProjectsToolName, callTool]);
+  }, [serverStatus, listProjectsToolName, listProjectsTool, callTool]);
 
   useEffect(() => {
     if (serverStatus !== 'connected' || !listProjectsToolName) {
