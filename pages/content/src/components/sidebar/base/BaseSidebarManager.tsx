@@ -115,21 +115,42 @@ export abstract class BaseSidebarManager {
       const width = isCollapsed ? 56 : sidebarWidth || 320;
       document.documentElement.style.setProperty('--sidebar-width-mcp', `${width}px`);
 
-      // Apply specific inline styles directly to the HTML element with !important
-      document.documentElement.style.setProperty('position', 'relative', 'important');
-      document.documentElement.style.setProperty('margin-right', `${width}px`, 'important');
-      document.documentElement.style.setProperty('width', `calc(100% - ${width}px)`, 'important');
-      document.documentElement.style.setProperty('min-height', '100vh', 'important');
-      document.documentElement.style.setProperty('box-sizing', 'border-box', 'important');
+      // Keep the shadow host on <html> (sibling of <body>) so shrinking/transforming <body>
+      // never traps the fixed MCP sidebar inside the narrowed page container.
+      if (this.shadowHost && this.shadowHost.parentElement === document.body && document.documentElement) {
+        document.documentElement.appendChild(this.shadowHost);
+      }
 
-      // Also apply styles to body for better compatibility with different website layouts
-      document.body.style.setProperty('margin-right', '0', 'important');
-      document.body.style.setProperty('padding-right', '0', 'important');
-      document.body.style.setProperty('box-sizing', 'border-box', 'important');
-      document.body.style.setProperty('max-width', 'none', 'important');
+      // Keep <html> full-viewport so fixed sidebar stays pinned to the viewport right edge,
+      // while shrinking <body> to the remaining viewport width.
+      document.documentElement.style.removeProperty('margin-right');
+      document.documentElement.style.removeProperty('width');
+      document.documentElement.style.removeProperty('transform');
+      document.documentElement.style.setProperty('overflow-x', 'hidden', 'important');
+
+      if (document.body) {
+        document.body.style.setProperty('position', 'relative', 'important');
+        document.body.style.setProperty('width', `calc(100vw - ${width}px)`, 'important');
+        document.body.style.setProperty('max-width', `calc(100vw - ${width}px)`, 'important');
+        document.body.style.setProperty('margin-right', `${width}px`, 'important');
+        document.body.style.setProperty('padding-right', '0', 'important');
+        document.body.style.setProperty('box-sizing', 'border-box', 'important');
+        document.body.style.setProperty('overflow-x', 'hidden', 'important');
+      }
 
       // Add classes to HTML root for CSS-based layout adjustments
       document.documentElement.classList.add('push-mode-enabled');
+      document.documentElement.classList.remove('push-mode-transform');
+
+      // On full-viewport app shells (ChatGPT, Claude, Gemini, AI Studio, etc.), establish
+      // <body> as the containing block for position:fixed descendants so fixed headers/buttons
+      // (e.g. ChatGPT's top-right Subscribe/Share bar) anchor to body's right edge instead of
+      // sitting behind the sidebar.
+      if (this.shouldContainFixedOnBody()) {
+        document.documentElement.classList.add('push-mode-fixed-cb');
+      } else {
+        document.documentElement.classList.remove('push-mode-fixed-cb');
+      }
 
       // Add collapsed state class if needed
       if (isCollapsed) {
@@ -159,21 +180,33 @@ export abstract class BaseSidebarManager {
       }
     } else {
       // Remove all inline styles when push mode is disabled
+      document.documentElement.style.removeProperty('--sidebar-width-mcp');
       document.documentElement.style.removeProperty('position');
       document.documentElement.style.removeProperty('margin-right');
       document.documentElement.style.removeProperty('width');
       document.documentElement.style.removeProperty('min-height');
       document.documentElement.style.removeProperty('box-sizing');
       document.documentElement.style.removeProperty('transform');
+      document.documentElement.style.removeProperty('overflow-x');
 
       // Remove body styles
-      document.body.style.removeProperty('margin-right');
-      document.body.style.removeProperty('padding-right');
-      document.body.style.removeProperty('box-sizing');
-      document.body.style.removeProperty('max-width');
+      if (document.body) {
+        document.body.style.removeProperty('position');
+        document.body.style.removeProperty('width');
+        document.body.style.removeProperty('max-width');
+        document.body.style.removeProperty('margin-right');
+        document.body.style.removeProperty('padding-right');
+        document.body.style.removeProperty('box-sizing');
+        document.body.style.removeProperty('overflow-x');
+      }
 
       // Remove push mode classes when disabled
-      document.documentElement.classList.remove('push-mode-enabled', 'sidebar-collapsed', 'push-mode-transform');
+      document.documentElement.classList.remove(
+        'push-mode-enabled',
+        'push-mode-fixed-cb',
+        'sidebar-collapsed',
+        'push-mode-transform',
+      );
     }
 
     // Ensure push mode styles are in the document
@@ -226,8 +259,11 @@ export abstract class BaseSidebarManager {
   public updatePushModeStyles(width: number): void {
     if (this._isPushContentMode) {
       document.documentElement.style.setProperty('--sidebar-width-mcp', `${width}px`);
-      document.documentElement.style.setProperty('margin-right', `${width}px`, 'important');
-      document.documentElement.style.setProperty('width', `calc(100% - ${width}px)`, 'important');
+      if (document.body) {
+        document.body.style.setProperty('width', `calc(100vw - ${width}px)`, 'important');
+        document.body.style.setProperty('max-width', `calc(100vw - ${width}px)`, 'important');
+        document.body.style.setProperty('margin-right', `${width}px`, 'important');
+      }
       logMessage(`[BaseSidebarManager] Updated push mode styles to width: ${width}px`);
     }
   }
@@ -236,11 +272,53 @@ export abstract class BaseSidebarManager {
    * Remove all push mode styles (used for cleanup)
    */
   public removePushModeStyles(): void {
+    document.documentElement.style.removeProperty('--sidebar-width-mcp');
     document.documentElement.style.removeProperty('position');
     document.documentElement.style.removeProperty('margin-right');
     document.documentElement.style.removeProperty('width');
     document.documentElement.style.removeProperty('min-height');
-    document.documentElement.classList.remove('push-mode-enabled', 'sidebar-collapsed');
+    document.documentElement.style.removeProperty('box-sizing');
+    document.documentElement.style.removeProperty('transform');
+    document.documentElement.style.removeProperty('overflow-x');
+    if (document.body) {
+      document.body.style.removeProperty('position');
+      document.body.style.removeProperty('width');
+      document.body.style.removeProperty('max-width');
+      document.body.style.removeProperty('margin-right');
+      document.body.style.removeProperty('padding-right');
+      document.body.style.removeProperty('box-sizing');
+      document.body.style.removeProperty('overflow-x');
+    }
+    document.documentElement.classList.remove(
+      'push-mode-enabled',
+      'push-mode-fixed-cb',
+      'sidebar-collapsed',
+      'push-mode-transform',
+    );
+  }
+
+  /**
+   * Determine whether it is safe to establish <body> as the containing block for position:fixed
+   * descendants (via transform: translateZ(0)). True for full-viewport SPA shells like ChatGPT,
+   * Claude, Gemini, and AI Studio where scrolling happens inside inner containers rather than body.
+   */
+  private shouldContainFixedOnBody(): boolean {
+    if (!document.body) return false;
+    const htmlStyle = window.getComputedStyle(document.documentElement);
+    const bodyStyle = window.getComputedStyle(document.body);
+    if (
+      bodyStyle.overflowY === 'hidden' ||
+      bodyStyle.overflow === 'hidden' ||
+      htmlStyle.overflowY === 'hidden' ||
+      htmlStyle.overflow === 'hidden'
+    ) {
+      return true;
+    }
+    if (document.body.scrollHeight <= window.innerHeight + 4) {
+      return true;
+    }
+    const host = window.location.hostname;
+    return /(^|\.)(chatgpt\.com|openai\.com|claude\.ai|gemini\.google\.com|aistudio\.google\.com|deepseek\.com|grok\.com)$/i.test(host);
   }
 
   /**
@@ -291,30 +369,39 @@ export abstract class BaseSidebarManager {
         /* High-priority push mode styles with !important to override website styles */
         html.push-mode-enabled {
           overflow-x: hidden !important;
-          transition: margin-right 0.4s cubic-bezier(0.25, 0.8, 0.25, 1) !important, 
-                      width 0.4s cubic-bezier(0.25, 0.8, 0.25, 1) !important,
-                      transform 0.4s cubic-bezier(0.25, 0.8, 0.25, 1) !important;
           box-sizing: border-box !important;
         }
-        
-        /* Force position and dimensions for push mode */
-        html.push-mode-enabled {
-          position: relative !important;
-        }
-        
-        /* Alternative transform-based push mode for websites that override margin/width */
-        html.push-mode-enabled.push-mode-transform {
-          transform: translateX(calc(var(--sidebar-width-mcp, 320px) * -1)) !important;
-          width: 100vw !important;
-          margin-right: 0 !important;
-        }
-        
-        /* Ensure body also respects the new layout */
+
+        /* Shrink <body> to the viewport area left of the sidebar */
         html.push-mode-enabled body {
-          margin-right: 0 !important;
+          position: relative !important;
+          width: calc(100vw - var(--sidebar-width-mcp, 320px)) !important;
+          max-width: calc(100vw - var(--sidebar-width-mcp, 320px)) !important;
+          margin-right: var(--sidebar-width-mcp, 320px) !important;
           padding-right: 0 !important;
           overflow-x: hidden !important;
           box-sizing: border-box !important;
+          transition: width 0.25s cubic-bezier(0.4, 0.0, 0.2, 1) !important,
+                      max-width 0.25s cubic-bezier(0.4, 0.0, 0.2, 1) !important,
+                      margin-right 0.25s cubic-bezier(0.4, 0.0, 0.2, 1) !important;
+        }
+
+        /* Establish <body> as the containing block for position:fixed descendants on full-viewport
+           SPA shells so fixed headers/action bars (e.g. ChatGPT top-right buttons) stay clear of the sidebar. */
+        html.push-mode-enabled.push-mode-fixed-cb body {
+          transform: translateZ(0) !important;
+        }
+
+        /* Clamp w-screen / 100vw app shells inside <body> so they shrink with <body> instead of
+           overflowing behind the sidebar. */
+        html.push-mode-enabled body > *:not(#mcp-sidebar-shadow-host):not([id^="mcp-"]),
+        html.push-mode-enabled body [class*="w-screen"],
+        html.push-mode-enabled body [class*="100vw"] {
+          max-width: 100% !important;
+        }
+
+        html.push-mode-enabled body [class*="min-w-screen"] {
+          min-width: 0 !important;
         }
         
         /* Ensure fixed elements don't overlap with sidebar */
@@ -356,7 +443,7 @@ export abstract class BaseSidebarManager {
         }
         
         /* Add subtle backdrop effect */
-        body:has(#mcp-sidebar-shadow-host.initialized) {
+        html:has(#mcp-sidebar-shadow-host.initialized) body {
           transition: filter 0.3s ease;
         }
         
@@ -442,7 +529,7 @@ export abstract class BaseSidebarManager {
 
         logMessage('[BaseSidebarManager] Shadow host created and set to display: none.');
 
-        document.body.appendChild(this.shadowHost);
+        (document.documentElement || document.body).appendChild(this.shadowHost);
 
         // Attach shadow root
         this.shadowRoot = this.shadowHost.attachShadow({ mode: 'open' });

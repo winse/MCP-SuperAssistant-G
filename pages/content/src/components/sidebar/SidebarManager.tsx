@@ -462,28 +462,21 @@ export class SidebarManager extends BaseSidebarManager {
    * @param isCollapsed Whether the sidebar should be in collapsed state
    */
   private verifyAndRetryPushMode(width: number, isCollapsed: boolean): void {
-    // Check if push mode styles are actually applied
+    // Check if push mode styles are actually applied to <body> and <html>
     const hasClass = document.documentElement.classList.contains('push-mode-enabled');
-    const hasMargin = document.documentElement.style.marginRight !== '';
-    const hasWidth = document.documentElement.style.width !== '';
+    const body = document.body;
+    const hasMargin = !!body && body.style.marginRight !== '';
+    const hasWidth = !!body && body.style.width !== '';
 
     const isPushModeApplied = hasClass && hasMargin && hasWidth;
 
-    // Also check computed styles to see if they match what we set
-    const computedStyle = window.getComputedStyle(document.documentElement);
-    const computedMarginRight = computedStyle.marginRight;
+    const computedStyle = body ? window.getComputedStyle(body) : null;
+    const computedMarginRight = computedStyle?.marginRight ?? '';
     const expectedMargin = `${width}px`;
     const marginApplied = computedMarginRight === expectedMargin;
 
     if (!isPushModeApplied || !marginApplied) {
       logMessage(`[SidebarManager] Push mode verification failed. Applied: ${isPushModeApplied}, Margin correct: ${marginApplied} (expected: ${expectedMargin}, got: ${computedMarginRight})`);
-
-      if (!marginApplied) {
-        // If margin-based approach isn't working, try transform-based approach
-        logMessage('[SidebarManager] Falling back to transform-based push mode');
-        document.documentElement.classList.add('push-mode-transform');
-        document.documentElement.style.setProperty('transform', `translateX(-${width}px)`, 'important');
-      }
 
       // Retry applying push mode after a short delay
       setTimeout(() => {
@@ -492,17 +485,14 @@ export class SidebarManager extends BaseSidebarManager {
         // Verify again after retry
         setTimeout(() => {
           const retryHasClass = document.documentElement.classList.contains('push-mode-enabled');
-          const retryHasMargin = document.documentElement.style.marginRight !== '';
-          const retryHasWidth = document.documentElement.style.width !== '';
-          const retryComputedStyle = window.getComputedStyle(document.documentElement);
-          const retryMarginApplied = retryComputedStyle.marginRight === expectedMargin || 
-                                    retryComputedStyle.transform.includes('translateX');
+          const retryBody = document.body;
+          const retryHasMargin = !!retryBody && retryBody.style.marginRight !== '';
+          const retryComputedMargin = retryBody ? window.getComputedStyle(retryBody).marginRight : '';
 
-          if (retryHasClass && (retryHasMargin || retryMarginApplied)) {
+          if (retryHasClass && (retryHasMargin || retryComputedMargin === expectedMargin)) {
             logMessage('[SidebarManager] Push mode successfully applied after retry');
           } else {
-            logMessage('[SidebarManager] Push mode still failed after retry - website may be interfering');
-            logMessage(`[SidebarManager] Final state - margin-right: ${retryComputedStyle.marginRight}, transform: ${retryComputedStyle.transform}`);
+            logMessage(`[SidebarManager] Push mode still failed after retry - body margin-right: ${retryComputedMargin}`);
           }
         }, 100);
       }, 50);
