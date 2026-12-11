@@ -18,6 +18,7 @@
  */
 
 import { ChatGPTAdapter } from '@src/plugins/adapters/chatgpt.adapter';
+import { BaseSidebarManager } from '@src/components/sidebar/base/BaseSidebarManager';
 import { inputChips } from '@src/services/input-chips';
 import { automationService } from '@src/services/automation.service';
 import { stopStalledStreamDetection } from '@src/render_prescript/src/observer/stalledStreamHandler';
@@ -809,6 +810,56 @@ async function main() {
     assert(sendClicks === 1, `expected 1 send click on manual send, got ${sendClicks}`);
     assert(!chipIsPresent(), 'chip must remain consumed after manual send');
     await adapter.cleanup();
+  });
+
+  await runTest('ChatGPT: push content mode shrinks body, clamps w-screen/fixed elements, and mounts shadow host on <html>', async () => {
+    window.__setMockHost('chatgpt.com');
+    window.__setMockPath('/c/push-mode-test');
+    document.body.innerHTML = '<div class="w-screen h-screen"><header style="position:fixed;right:0;top:0">Share</header></div>';
+
+    class TestSidebarManager extends BaseSidebarManager {
+      protected createSidebarContent() { return null; }
+      public refreshContent() {}
+      public showWithToolOutputs() {}
+    }
+
+    const mgr = new TestSidebarManager('chatgpt');
+    await mgr.initialize();
+    const host = mgr.getShadowHost();
+    assert(host, 'shadow host should be created');
+    assert(host!.parentElement === document.documentElement, 'shadow host must be mounted on <html> as sibling of <body>');
+
+    // Expanded push mode (320px)
+    mgr.setPushContentMode(true, 320, false);
+    assert(document.documentElement.classList.contains('push-mode-enabled'), 'push-mode-enabled class missing');
+    assert(document.documentElement.classList.contains('push-mode-fixed-cb'), 'push-mode-fixed-cb class missing on chatgpt.com');
+    assert(document.documentElement.style.getPropertyValue('--sidebar-width-mcp') === '320px', 'CSS var should be 320px');
+    assert(document.body.style.width === 'calc(100vw - 320px)', `expected body width calc(100vw - 320px), got ${document.body.style.width}`);
+    assert(document.body.style.marginRight === '320px', `expected body marginRight 320px, got ${document.body.style.marginRight}`);
+    const styleEl = document.getElementById('mcp-sidebar-push-styles');
+    assert(styleEl && styleEl.textContent?.includes('push-mode-fixed-cb') && styleEl.textContent?.includes('w-screen'), 'push mode stylesheet missing fixed-cb / w-screen rules');
+
+    // Minimized push mode (56px)
+    mgr.setPushContentMode(true, 56, true);
+    assert(document.documentElement.classList.contains('sidebar-collapsed'), 'sidebar-collapsed class missing when minimized');
+    assert(document.documentElement.style.getPropertyValue('--sidebar-width-mcp') === '56px', 'CSS var should be 56px when minimized');
+    assert(document.body.style.width === 'calc(100vw - 56px)', `expected body width calc(100vw - 56px), got ${document.body.style.width}`);
+    assert(document.body.style.marginRight === '56px', `expected body marginRight 56px, got ${document.body.style.marginRight}`);
+
+    // Resize update (400px)
+    mgr.setPushContentMode(true, 320, false);
+    mgr.updatePushModeStyles(400);
+    assert(document.body.style.width === 'calc(100vw - 400px)', `expected body width calc(100vw - 400px), got ${document.body.style.width}`);
+    assert(document.body.style.marginRight === '400px', `expected body marginRight 400px, got ${document.body.style.marginRight}`);
+
+    // Disable push mode -> clean restore
+    mgr.setPushContentMode(false);
+    assert(!document.documentElement.classList.contains('push-mode-enabled'), 'push-mode-enabled should be removed');
+    assert(!document.documentElement.classList.contains('push-mode-fixed-cb'), 'push-mode-fixed-cb should be removed');
+    assert(document.body.style.width === '', `body width should be cleared, got ${document.body.style.width}`);
+    assert(document.body.style.marginRight === '', `body marginRight should be cleared, got ${document.body.style.marginRight}`);
+
+    mgr.destroy();
   });
 
   window.__testResults = results;
